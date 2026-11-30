@@ -24,6 +24,7 @@ use dynamo_rs::peak_assign::{
     assign_peak_sophase, assign_peak_sopower, assign_peak_stage, soph_peak_mask,
 };
 use dynamo_rs::refine::{hann_event_spectra, refine_from_spectra, DetrendOpt};
+use dynamo_rs::run::compute_summary_spectrogram;
 use dynamo_rs::so_phase::so_phase_from_eeg;
 use dynamo_rs::so_power::{so_power_from_spectrogram, NormMethod};
 use ndarray::{Array1, Array2};
@@ -576,4 +577,62 @@ fn so_power_matches_matlab() {
         );
     }
     assert!(n_finite > 0, "MATLAB SO-power is all NaN, so the fixture tests nothing");
+}
+
+/// The summary-figure spectrogram: MATLAB `displaySummaryPlot.m`, which
+/// calls `multitaper_spectrogram_dynamo` over 2 to 25 Hz with [15 29]
+/// tapers and a 30 s window stepped by 15 s.
+///
+/// Tolerance: the time and frequency axes within 1e-9. Power within a
+/// relative 1e-5, because MATLAB computes and returns the spectrogram in
+/// single precision. The largest relative difference on this fixture is
+/// 3.2e-6.
+#[test]
+fn summary_spectrogram_matches_matlab() {
+    const AXIS_TOLERANCE: f64 = 1e-9;
+    const RELATIVE_POWER_TOLERANCE: f64 = 1e-5;
+    let fs = read_f64("fs")[0];
+    let signal = Array1::from_vec(read_f64("signal"));
+    let dims = read_f64("summary_spect_dims");
+    let n_freqs = dims[0] as usize;
+    let n_times = dims[1] as usize;
+    let matlab_spect = read_f64("summary_spect");
+    let matlab_times = read_f64("summary_spect_times");
+    let matlab_freqs = read_f64("summary_spect_freqs");
+
+    // The recording starts at time zero and no progress reports are wanted.
+    let recording_start = 0.0;
+    let no_progress = None;
+    let (kernel_spect, kernel_freqs, kernel_times) =
+        compute_summary_spectrogram(signal.view(), fs, recording_start, no_progress)
+            .expect("summary spectrogram failed");
+
+    assert_eq!(kernel_spect.dim(), (n_freqs, n_times));
+    for i in 0..n_times {
+        assert!(
+            (kernel_times[i] - matlab_times[i]).abs() <= AXIS_TOLERANCE,
+            "window time {}: kernel {}, MATLAB {}",
+            i, kernel_times[i], matlab_times[i]
+        );
+    }
+    for i in 0..n_freqs {
+        assert!(
+            (kernel_freqs[i] - matlab_freqs[i]).abs() <= AXIS_TOLERANCE,
+            "frequency {}: kernel {}, MATLAB {}",
+            i, kernel_freqs[i], matlab_freqs[i]
+        );
+    }
+    // The fixture holds the matrix row by row: one frequency after another.
+    for freq_index in 0..n_freqs {
+        for time_index in 0..n_times {
+            let kernel_power = kernel_spect[[freq_index, time_index]];
+            let matlab_power = matlab_spect[freq_index * n_times + time_index];
+            let relative_difference = (kernel_power - matlab_power).abs() / matlab_power.abs();
+            assert!(
+                relative_difference <= RELATIVE_POWER_TOLERANCE,
+                "power at {} Hz, {} s: kernel {}, MATLAB {}",
+                matlab_freqs[freq_index], matlab_times[time_index], kernel_power, matlab_power
+            );
+        }
+    }
 }
