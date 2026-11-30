@@ -29,7 +29,7 @@ function gen_matlab_pipeline_fixtures(toolbox_dir)
 %
 %   See also: detect_artifacts, computeSOphase, computeSOpower,
 %   computeTFPeaks, extractTFPeaks, refinePeakFrequency, computePeakStage,
-%   soph_peak_mask
+%   soph_peak_mask, displaySummaryPlot
 %
 %   ∿∿∿  Prerau Laboratory MATLAB Codebase · sleepEEG.org  ∿∿∿
 
@@ -54,6 +54,23 @@ write_f64(out_dir, 'stage_vals', stage_vals);
 artifacts = logical(detect_artifacts(data, Fs));
 write_f64(out_dir, 'artifacts', double(artifacts(:)));
 fprintf('artifacts: %d of %d samples\n', sum(artifacts), numel(artifacts));
+
+%% Summary-figure spectrogram (displaySummaryPlot.m)
+% The same call displaySummaryPlot makes: its default 2 to 25 Hz range,
+% [15 29] tapers, a 30 s window with a 15 s step. Arguments after the
+% window: default FFT length, linear detrend, default weighting, no plot,
+% no verbose output.
+summary_freq_range = [2 25];
+[summary_spect, summary_spect_times, summary_spect_freqs] = multitaper_spectrogram_dynamo(data, Fs, summary_freq_range, ...
+    [15 29], [30 15], [], 'linear', [], false, false);
+% The MATLAB backend returns single precision and the Rust one double. A
+% double here would mean the kernel is being compared against itself.
+assert(isa(summary_spect, 'single'), 'the summary spectrogram did not come from the MATLAB backend');
+write_f64(out_dir, 'summary_spect_dims', size(summary_spect));
+write_f64(out_dir, 'summary_spect', double(summary_spect)');   % row by row
+write_f64(out_dir, 'summary_spect_times', summary_spect_times);
+write_f64(out_dir, 'summary_spect_freqs', summary_spect_freqs);
+fprintf('summary spectrogram: %d x %d\n', size(summary_spect, 1), size(summary_spect, 2));
 
 %% Stage 2: slow-oscillation phase (computeSOphase.m)
 so_band = [0.3 1.5];
