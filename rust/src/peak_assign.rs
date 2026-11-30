@@ -13,6 +13,8 @@
 //!   fill=0 for peaks outside the staging range. The artifact override sets the
 //!   stage to 6 when the nearest `artifacts` sample is true
 //!   (`interp1(..., 'nearest')`, an exact midpoint goes to the later sample).
+//! * `soph_peak_mask`: MATLAB `soph_peak_mask.m`, the peaks that built the
+//!   SOPH histograms: stage in the SOPH stages and SO-power not NaN.
 //! * `assign_peak_sopower`: MATLAB's padded `interp1`: the series is
 //!   extended by one grid step at each end with the endpoint value, so a
 //!   query within one step of either end gets the endpoint value and a
@@ -22,6 +24,9 @@
 
 /// Stage code given to a peak that falls on an artifact sample.
 const ARTIFACT_STAGE: f64 = 6.0;
+
+/// The artifact stage as the integer code the per-peak stage column holds.
+pub const ARTIFACT_STAGE_CODE: u8 = 6;
 
 /// Previous-neighbor (step) interpolation: each query `q` maps to the value
 /// `fp[i]` where `i` is the largest index with `xp[i] <= q`. Queries outside
@@ -226,6 +231,51 @@ pub fn assign_peak_stage(
     stages
 }
 
+/// Whether a peak with stage code `stage` is in the sleep stages the SOPHs
+/// are built from.
+///
+/// With a stage list this is MATLAB's `ismember(PeakStage, SOPH_stages)`.
+/// A peak on an artifact carries the artifact stage (see
+/// [`assign_peak_stage`]), so the usual NREM list leaves artifact peaks out.
+///
+/// An empty `soph_stages` means the recording is analyzed without staging.
+/// Then every peak counts except the ones on an artifact.
+pub fn stage_is_in_soph(stage: u8, soph_stages: &[u8]) -> bool {
+    if soph_stages.is_empty() {
+        stage != ARTIFACT_STAGE_CODE
+    } else {
+        soph_stages.contains(&stage)
+    }
+}
+
+/// Which peaks built the SOPH histograms: MATLAB `soph_peak_mask.m`,
+/// `ismember(PeakStage, SOPH_stages) & ~isnan(SOpower)`.
+///
+/// This is the peak population the modes were fit to, so it is the only
+/// set of peaks that can belong to a mode. The per-mode peak statistics
+/// (the `Pk*` columns) are computed over it. A peak with no SO-power never
+/// entered a histogram, even when its stage is right.
+///
+/// Frequency and time are deliberately not tested, as in MATLAB. The mode
+/// assignment rule decides which of these peaks belong to a mode.
+///
+/// `peak_stage` and `peak_sopower` hold one entry per peak and must have
+/// the same length.
+pub fn soph_peak_mask(peak_stage: &[u8], peak_sopower: &[f64], soph_stages: &[u8]) -> Vec<bool> {
+    assert_eq!(
+        peak_stage.len(),
+        peak_sopower.len(),
+        "peak_stage and peak_sopower must have one entry per peak"
+    );
+    let mut in_soph = Vec::with_capacity(peak_stage.len());
+    for peak_index in 0..peak_stage.len() {
+        let stage_selected = stage_is_in_soph(peak_stage[peak_index], soph_stages);
+        let has_sopower = !peak_sopower[peak_index].is_nan();
+        in_soph.push(stage_selected && has_sopower);
+    }
+    in_soph
+}
+
 /// Assign SO-power to each peak: MATLAB's one-step-padded linear interp of
 /// the normalized SO-power time series (`computePeakSOpower.m`). A peak at
 /// an excluded (NaN) stretch of the series gets NaN.
@@ -258,6 +308,30 @@ pub fn assign_peak_sophase(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soph_peak_mask_needs_a_selected_stage_and_an_sopower() {
+        // Stages: N3, N2, wake, artifact, N2 with no SO-power.
+        let peak_stage = [1u8, 2, 5, 6, 2];
+        let peak_sopower = [0.5, 1.0, 2.0, 3.0, f64::NAN];
+        let nrem_stages = [1u8, 2, 3];
+
+        let in_soph = soph_peak_mask(&peak_stage, &peak_sopower, &nrem_stages);
+
+        assert_eq!(in_soph, vec![true, true, false, false, false]);
+    }
+
+    #[test]
+    fn soph_peak_mask_without_staging_keeps_every_peak_off_an_artifact() {
+        // Stages: unknown, wake, artifact, unknown with no SO-power.
+        let peak_stage = [0u8, 5, 6, 0];
+        let peak_sopower = [0.5, 1.0, 2.0, f64::NAN];
+        let no_stage_list: [u8; 0] = [];
+
+        let in_soph = soph_peak_mask(&peak_stage, &peak_sopower, &no_stage_list);
+
+        assert_eq!(in_soph, vec![true, true, false, false]);
+    }
 
     #[test]
     fn previous_step_basic() {

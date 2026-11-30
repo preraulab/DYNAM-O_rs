@@ -32,6 +32,11 @@
 #define MODE_THETA 5
 
 /**
+ * The artifact stage as the integer code the per-peak stage column holds.
+ */
+#define ARTIFACT_STAGE_CODE 6
+
+/**
  * Stats-CSV schema version written by this crate (OUTPUT_FORMAT.md §8.2):
  * format 3 = the 14-column layout below plus the `#` provenance preamble.
  * Format 2 is the same columns with no preamble. Format 1 is the
@@ -81,6 +86,7 @@
  * | 15    | 2026-11-17 | `PrefPhase` and `Coupling` in the power paramfit CSV are NaN for a mode whose `FreqMean` lies outside the phase fit's frequency window. The phase model is zero there, so the argmax returned the first SO-phase bin with a coupling of 0, a value that reads as real. Only reachable when the power and phase fits use different frequency windows, or a frequency row is invalid for the phase fit only. Every other value is unchanged. No settings value changes shape or meaning; the migration is a changelog no-op. |
  * | 16    | 2026-11-19 | The TF-peak region labels found on the downsampled segment are resized to full resolution exactly as MATLAB `imresize(..., 'nearest')` does (kernel `resize_labels_nn`, DYNAM-O_rs #39). A full-resolution column that falls halfway between two downsampled columns was rounded half to even. `imresize` settles it by its own floating-point arithmetic, so for a 571-column segment (30 s at the default 0.05 s step) column 286 read a different downsampled column than in MATLAB, and regions touching it entered the trim with a few more or fewer pixels. On the three Twin test nights 2 of 136,238 peaks move (by at most 0.028 s and 0.007 Hz), no peak is added or removed, and every paramfit value is unchanged. No settings value changes shape or meaning; the migration is a changelog no-op. |
  * | 17    | 2026-11-22 | SOPHs rebuilt from a results folder's cache (the second phase of `dynamo-cli batch`, and app re-runs that rebuild SOPHs or fits from `stats.csv` + `aux.h5`) count SO-power time-in-bin on the same series as a full run and MATLAB `computeSOpower.m` with `retain_Fs`: the cached window series interpolated through its finite windows onto the EEG sample grid, then NaN at the artifact samples only. The rebuild used the window series as stored, where every window overlapping an artifact and every outlier window is NaN, so it counted about 6% less valid NREM time on the Twin test cohort and its SO-power SOPH rates came out 2% to 8% high, by a different factor in each SO-power row (relative L1 2.7% to 5.4% against a full run; on one night a column crossed `hist.min_time_in_bin`). It now matches a full run to about 1e-5, the remainder being peaks on a bin edge whose per-peak values the stats CSV stores rounded. The rebuild's sample grid also includes both ends of the scored window, as a full run's does: it was one sample short, which moved the end of a recording's last artifact span by one sample in a rebuilt aux file. Full runs are unchanged. No settings value changes shape or meaning; the migration is a changelog no-op. |
+ * | 18    | 2026-11-30 | The per-mode peak statistics (the `Pk*` columns of the paramfit CSVs) are computed over the peaks MATLAB `soph_peak_mask.m` selects: stage in `hist.soph_stages` and an SO-power that is not NaN, with no test on frequency or time. One kernel function, `peak_assign::soph_peak_mask`, now gives this population to a full run, a cache rebuild and the app's batch refit. Each of the three had its own rule: a full run also required the peak inside `time_range` and `hist.freq_range`, a cache rebuild required it inside `mtm.freq_range`, and the batch refit tested the stage only. A full run changes most, because peaks outside `hist.freq_range` that lie inside a mode's assignment contour now count: on Twin night TS00304 the two SO-phase modes went from 10279 and 9462 peaks to 14184 and 10321, and one of five SO-power modes from 1880 to 1952, with the other `Pk*` columns of those modes moving with the counts. A full run and a batch run of that night now agree on every SO-power mode's count and differ by 2 peaks on each SO-phase mode, which is the per-peak rounding in the stats CSV. Batch outputs are unchanged on the three Twin test nights: the rule only drops in-stage peaks with no SO-power (4 to 20 per night), and none of those was in a mode. With an empty `hist.soph_stages` (no staging) the population is every peak that is not on an artifact, and the histograms select their peaks the same way; they took artifact peaks too. Histograms, fits and every other column are unchanged. No settings value changes shape or meaning; the migration is a changelog no-op. |
  *
  * A value changing meaning without changing its name or type is a rare
  * and deliberate act; entries land here only when the same file would
@@ -89,7 +95,7 @@
  * from `√2·σ` to `σ` has to remain available or those files become
  * unmigratable. Freezing the table is not a reason to delete the field.
  */
-#define SEMANTICS_VERSION 17
+#define SEMANTICS_VERSION 18
 
 /**
  * Footprint radius the density rules use when none is spelled out.

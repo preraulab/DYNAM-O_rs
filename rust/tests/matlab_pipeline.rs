@@ -20,7 +20,9 @@ use dynamo_rs::artifacts::{detect_artifacts_with_slope_test, ArtifactOpts};
 use dynamo_rs::extract_pipeline::{extract_tfpeaks_segment, ExtractParams};
 use dynamo_rs::filter_cache::get_sophase_sos;
 use dynamo_rs::mask::mask_spectrogram;
-use dynamo_rs::peak_assign::{assign_peak_sophase, assign_peak_sopower, assign_peak_stage};
+use dynamo_rs::peak_assign::{
+    assign_peak_sophase, assign_peak_sopower, assign_peak_stage, soph_peak_mask,
+};
 use dynamo_rs::refine::{hann_event_spectra, refine_from_spectra, DetrendOpt};
 use dynamo_rs::so_phase::so_phase_from_eeg;
 use dynamo_rs::so_power::{so_power_from_spectrogram, NormMethod};
@@ -332,6 +334,57 @@ fn per_peak_assignment_matches_matlab() {
         assert_same_or_both_nan("SO-power", query_times[i], kernel_so_power[i], matlab_so_power[i]);
         assert_same_or_both_nan("SO-phase", query_times[i], kernel_so_phase[i], matlab_so_phase[i]);
     }
+}
+
+/// The peaks that built the SOPHs: MATLAB `soph_peak_mask.m`,
+/// `ismember(PeakStage, SOPH_stages) & ~isnan(SOpower)`. This is the
+/// population the per-mode peak statistics are computed over.
+///
+/// The queries cover every stage code, including the artifact stage and
+/// the unknown stage. The fixture removes the SO-power of every fifth
+/// query, so some queries are in the right stage with no SO-power.
+///
+/// Tolerance: exact.
+#[test]
+fn soph_peak_mask_matches_matlab() {
+    let matlab_stage = read_f64("query_stage");
+    let matlab_so_power = read_f64("query_so_power_with_gaps");
+    let matlab_soph_stages = read_f64("soph_stages");
+    let matlab_in_soph = read_f64("query_in_soph");
+
+    // The fixture files hold doubles. The kernel takes integer stage codes.
+    let mut peak_stage: Vec<u8> = Vec::with_capacity(matlab_stage.len());
+    for stage in &matlab_stage {
+        peak_stage.push(*stage as u8);
+    }
+    let mut soph_stages: Vec<u8> = Vec::with_capacity(matlab_soph_stages.len());
+    for stage in &matlab_soph_stages {
+        soph_stages.push(*stage as u8);
+    }
+
+    let kernel_in_soph = soph_peak_mask(&peak_stage, &matlab_so_power, &soph_stages);
+
+    assert_eq!(kernel_in_soph.len(), matlab_in_soph.len());
+    let mut n_selected = 0usize;
+    let mut n_stage_ok_without_sopower = 0usize;
+    for i in 0..peak_stage.len() {
+        let matlab_selected = matlab_in_soph[i] != 0.0;
+        assert_eq!(
+            kernel_in_soph[i], matlab_selected,
+            "query {} with stage {} and SO-power {}: kernel {}, MATLAB {}",
+            i, peak_stage[i], matlab_so_power[i], kernel_in_soph[i], matlab_selected
+        );
+        if matlab_selected {
+            n_selected += 1;
+        }
+        if soph_stages.contains(&peak_stage[i]) && matlab_so_power[i].is_nan() {
+            n_stage_ok_without_sopower += 1;
+        }
+    }
+    // The check means little unless some queries are in, some are out, and
+    // at least one is out only because it has no SO-power.
+    assert!(n_selected > 0 && n_selected < peak_stage.len());
+    assert!(n_stage_ok_without_sopower > 0);
 }
 
 fn assert_same_or_both_nan(name: &str, time: f64, kernel_value: f64, matlab_value: f64) {
