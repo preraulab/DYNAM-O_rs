@@ -242,10 +242,16 @@ pub fn rebuild_from_cache(inp: &RebuildInputs) -> Result<DynamoOutputs, DynamoEr
         .iter()
         .zip(inp.peak_stage.iter())
         .map(|(&pf, &st)| {
-            let stage_ok = soph_stages_u8.is_empty() || soph_stages_u8.contains(&st);
+            let stage_ok = crate::peak_assign::stage_is_in_soph(st, soph_stages_u8);
             stage_ok && pf >= mtm_fa && pf <= mtm_fb
         })
         .collect();
+
+    // The peaks that built the SOPHs, for the per-mode peak statistics.
+    // `peak_in_analysis` above is the narrower selection the histogram
+    // binning uses.
+    let peak_in_hist: Vec<bool> =
+        crate::peak_assign::soph_peak_mask(inp.peak_stage, inp.peak_sopower, soph_stages_u8);
 
     // Shared SOPH builder — single source of truth with the full run. The
     // cache path feeds an EMPTY SO-phase series (see the module note).
@@ -293,7 +299,7 @@ pub fn rebuild_from_cache(inp: &RebuildInputs) -> Result<DynamoOutputs, DynamoEr
         peak_sopower: inp.peak_sopower.to_vec(),
         peak_sophase: inp.peak_sophase.to_vec(),
         peak_stage: inp.peak_stage.to_vec(),
-        peak_in_hist: peak_in_analysis,
+        peak_in_hist,
         sopower_hist: soph.sopower_hist,
         hist_freq_centers: soph.hist_freq_centers,
         sopower_bin_centers: soph.sopower_bin_centers,

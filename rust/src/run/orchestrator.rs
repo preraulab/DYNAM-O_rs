@@ -235,11 +235,10 @@ pub struct DynamoOutputs {
     /// peaks whose nearest EEG sample is an artifact overridden to `6`
     /// (Artifact) and peaks outside the scored range set to `0` (Unknown).
     pub peak_stage: Vec<u8>,
-    /// Whether each peak passes the SOPH inclusion filter
-    /// (MATLAB `hist_peakidx`): `peak_stage ∈ SOPH_stages` AND peak inside
-    /// time_range AND `peak_freq` inside `mtm_freq_range`. Use this to
-    /// drive the summary scatter plot and any other "what's in the
-    /// histogram?" view.
+    /// Whether each peak built the SOPH histograms (MATLAB
+    /// `soph_peak_mask.m`): `peak_stage ∈ SOPH_stages` AND `peak_sopower`
+    /// not NaN. This is the population the per-mode peak statistics (the
+    /// `Pk*` columns) are computed over. Frequency and time are not tested.
     pub peak_in_hist: Vec<bool>,
 
     /// 2-D SO-power histogram: (sopower_bins, freq_bins). Empty (0×0) when
@@ -1324,7 +1323,7 @@ fn run_dynamo_impl(
         .zip(two_pass.stats.peak_freq.iter())
         .zip(peak_stage.iter())
         .map(|((&pt, &pf), &st)| {
-            let stage_ok = if soph_stages_u8.is_empty() { true } else { soph_stages_u8.contains(&st) };
+            let stage_ok = crate::peak_assign::stage_is_in_soph(st, &soph_stages_u8);
             stage_ok && pt >= tr_a && pt <= tr_b && pf >= hist_fa && pf <= hist_fb
         })
         .collect();
@@ -1500,6 +1499,11 @@ fn run_dynamo_impl(
         &so_phase_out.so_phase_times,
         &so_phase_out.so_phase_unwrapped,
     );
+    // The peaks that built the SOPHs, for the per-mode peak statistics.
+    // `peak_in_analysis` above is the narrower selection the histogram
+    // binning uses (it also tests time and frequency).
+    let peak_in_hist: Vec<bool> =
+        crate::peak_assign::soph_peak_mask(&peak_stage, &peak_sopower, &soph_stages_u8);
     // The wrapped series itself (on the SO-phase time grid, which may differ
     // from so_power_times) feeds the histogram's time-in-bin metric below.
     let mut so_phase_wrapped_own: Vec<f64> =
@@ -1542,7 +1546,7 @@ fn run_dynamo_impl(
             peak_sopower,
             peak_sophase,
             peak_stage,
-            peak_in_hist: peak_in_analysis,
+            peak_in_hist,
             sopower_hist: Array2::zeros((0, 0)),
             hist_freq_centers: Vec::new(),
             sopower_bin_centers: Vec::new(),
@@ -1618,9 +1622,6 @@ fn run_dynamo_impl(
     let spect_sfreqs: Vec<f64> = sfreqs.iter().copied().collect();
     let spect_stimes: Vec<f64> = stimes2.iter().copied().collect();
 
-    // `peak_in_hist` re-exports `peak_in_analysis` under the public-API name so
-    // summary scatter (and future consumers) can filter peaks.
-    let peak_in_hist: Vec<bool> = peak_in_analysis.clone();
     let sopower_hist = soph.sopower_hist;
     let sophase_hist = soph.sophase_hist;
     let hist_freq_centers = soph.hist_freq_centers;

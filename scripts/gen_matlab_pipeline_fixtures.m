@@ -28,7 +28,8 @@ function gen_matlab_pipeline_fixtures(toolbox_dir)
 %       difference in the regenerated files is a decision to review.
 %
 %   See also: detect_artifacts, computeSOphase, computeSOpower,
-%   computeTFPeaks, extractTFPeaks, refinePeakFrequency, computePeakStage
+%   computeTFPeaks, extractTFPeaks, refinePeakFrequency, computePeakStage,
+%   soph_peak_mask
 %
 %   ∿∿∿  Prerau Laboratory MATLAB Codebase · sleepEEG.org  ∿∿∿
 
@@ -286,6 +287,22 @@ write_f64(out_dir, 'query_times', query_times);
 write_f64(out_dir, 'query_stage', peak_stage);
 write_f64(out_dir, 'query_so_power', peak_so_power);
 write_f64(out_dir, 'query_so_phase', peak_so_phase);
+
+% Which of the queries count as peaks that built the SOPHs
+% (soph_peak_mask.m). This is the peak population DYNAMO.m hands to
+% annotateModesWithPeakStats. The SO-power of every fifth query is
+% removed first, so the mask is also checked on peaks that are in the
+% right stage and have no SO-power.
+SOPH_stages = [1 2 3];
+so_power_with_gaps = peak_so_power;
+so_power_with_gaps(1:5:end) = NaN;
+query_table = table(peak_stage(:), so_power_with_gaps(:), 'VariableNames', {'PeakStage', 'SOpower'});
+query_in_soph = soph_peak_mask(query_table, SOPH_stages);
+write_f64(out_dir, 'soph_stages', SOPH_stages);
+write_f64(out_dir, 'query_so_power_with_gaps', so_power_with_gaps);
+write_f64(out_dir, 'query_in_soph', double(query_in_soph));
+fprintf('queries in the SOPH stages with an SO-power: %d\n', sum(query_in_soph));
+
 fprintf('queries: %d (%d artifact-stage, %d NaN SO-power)\n', numel(query_times), sum(peak_stage == 6), sum(isnan(peak_so_power)));
 end
 
