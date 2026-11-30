@@ -32,6 +32,11 @@
 #define MODE_THETA 5
 
 /**
+ * The artifact stage as the integer code the per-peak stage column holds.
+ */
+#define ARTIFACT_STAGE_CODE 6
+
+/**
  * Stats-CSV schema version written by this crate (OUTPUT_FORMAT.md §8.2):
  * format 3 = the 14-column layout below plus the `#` provenance preamble.
  * Format 2 is the same columns with no preamble. Format 1 is the
