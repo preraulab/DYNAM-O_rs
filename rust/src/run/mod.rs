@@ -23,6 +23,7 @@ pub mod settings;
 pub mod settings_schema;
 pub mod soph;
 mod soph_build;
+pub use soph_build::compute_summary_spectrogram;
 pub use soph_build::take_last_splinefit_error;
 
 pub use rebuild::{rebuild_from_cache, RebuildInputs};
