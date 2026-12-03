@@ -836,7 +836,7 @@ mod tests {
     /// doc.)
     #[test]
     fn schema_fingerprint_is_pinned() {
-        const PINNED: &str = "70276e830d0888ef";
+        const PINNED: &str = "4ffcf8c5b375404a";
         let actual = fingerprint();
         assert_eq!(
             actual, PINNED,
