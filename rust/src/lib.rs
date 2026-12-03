@@ -1072,6 +1072,8 @@ mod python {
             freq_max,
             ht_db_min,
             expand_labels_distance,
+            with_height_data: with_height_data,
+            with_boundaries: with_boundaries,
         };
         let baseline_view = baseline.as_ref().map(|values| values.as_array());
         let (peaks, labels) = super::extract_pipeline::extract_tfpeaks(

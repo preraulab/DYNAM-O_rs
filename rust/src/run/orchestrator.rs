@@ -357,6 +357,8 @@ fn extract_params(
         freq_max: f64::INFINITY,
         ht_db_min: f64::NEG_INFINITY,
         expand_labels_distance: 0, // MATLAB-paint (default)
+        with_height_data: false,
+        with_boundaries: false,
     }
 }
 

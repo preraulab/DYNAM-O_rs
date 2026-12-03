@@ -149,6 +149,8 @@ fn run_extract(args: ExtractArgs) -> Result<(), Box<dyn std::error::Error>> {
         freq_max: defaults.freq_max,
         ht_db_min: defaults.ht_db_min,
         expand_labels_distance: args.expand_labels_distance,
+        with_height_data: true,
+        with_boundaries: true,
     };
 
     let (peaks, labels) = run_extract_from_spectrogram(
