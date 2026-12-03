@@ -1446,6 +1446,35 @@ mod tests {
             spect.view(), stimes.view(), sfreqs.view(), None, &params, None, None,
         ).expect("extract_tfpeaks failed");
 
+        // With the two optional lists off, every other column and the label
+        // image are the same to the bit, and each list holds one empty entry
+        // per peak.
+        let mut params_without_lists = params;
+        params_without_lists.with_height_data = false;
+        params_without_lists.with_boundaries = false;
+        let (peaks_without_lists, labels_without_lists) = extract_tfpeaks(
+            spect.view(), stimes.view(), sfreqs.view(), None, &params_without_lists, None, None,
+        ).expect("extract_tfpeaks failed");
+        assert_eq!(labels_without_lists, labels);
+        let bits = |values: &[f64]| -> Vec<u64> { values.iter().map(|v| v.to_bits()).collect() };
+        assert_eq!(bits(&peaks_without_lists.peak_time), bits(&peaks.peak_time));
+        assert_eq!(bits(&peaks_without_lists.peak_freq), bits(&peaks.peak_freq));
+        assert_eq!(bits(&peaks_without_lists.duration), bits(&peaks.duration));
+        assert_eq!(bits(&peaks_without_lists.bandwidth), bits(&peaks.bandwidth));
+        assert_eq!(bits(&peaks_without_lists.height), bits(&peaks.height));
+        assert_eq!(bits(&peaks_without_lists.volume), bits(&peaks.volume));
+        assert_eq!(bits(&peaks_without_lists.segment_num), bits(&peaks.segment_num));
+        assert_eq!(bits(&peaks_without_lists.bbox), bits(&peaks.bbox));
+        assert_eq!(bits(&peaks_without_lists.area), bits(&peaks.area));
+        assert_eq!(bits(&peaks_without_lists.peakiness), bits(&peaks.peakiness));
+        assert_eq!(peaks_without_lists.height_data.len(), peaks.len());
+        assert_eq!(peaks_without_lists.boundaries_xy.len(), peaks.len());
+        assert!(peaks_without_lists.height_data.iter().all(|values| values.is_empty()));
+        assert!(peaks_without_lists.boundaries_xy.iter().all(|points| points.is_empty()));
+        // With the lists on, every peak has its pixel values and an outline.
+        assert!(peaks.height_data.iter().all(|values| !values.is_empty()));
+        assert!(peaks.boundaries_xy.iter().all(|points| !points.is_empty() && points.len() % 2 == 0));
+
         // Shape matches the input spect.
         assert_eq!(labels.dim(), (n_f, n_t));
         // At least the two planted peaks should survive.
