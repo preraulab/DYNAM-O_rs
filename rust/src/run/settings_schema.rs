@@ -606,11 +606,36 @@ fn shape(v: &Value, path: &str, out: &mut Vec<(String, &'static str)>) {
     }
 }
 
+/// Settings that are written to a file only when they differ from their
+/// default (`skip_serializing_if` in `settings.rs`), as `(path, type)`.
+/// The serialized defaults do not hold them, so they are added to the
+/// schema shape here. [`diff`] accepts them in a file and does not report
+/// them as defaulted when they are absent, because absent is how their
+/// default is written.
+pub const OPTIONAL_SETTINGS: &[(&str, &str)] = &[(".output.stats_boundaries", "bool")];
+
+fn is_optional_setting(path: &str) -> bool {
+    for (optional_path, _) in OPTIONAL_SETTINGS {
+        if *optional_path == path {
+            return true;
+        }
+    }
+    false
+}
+
+/// The schema shape: every leaf of the serialized defaults plus the
+/// [`OPTIONAL_SETTINGS`].
 fn shape_of_defaults() -> Vec<(String, &'static str)> {
     let v = serde_json::to_value(DynamoSettings::default())
         .expect("DynamoSettings must serialize");
     let mut out = Vec::new();
     shape(&v, "", &mut out);
+    for (optional_path, optional_type) in OPTIONAL_SETTINGS {
+        let already_listed = out.iter().any(|(path, _)| path == optional_path);
+        if !already_listed {
+            out.push((optional_path.to_string(), *optional_type));
+        }
+    }
     out.sort();
     out
 }
@@ -700,7 +725,11 @@ pub fn diff(raw: &Value) -> SettingsReport {
     let default_map: BTreeMap<String, &'static str> = shape_of_defaults().into_iter().collect();
 
     let report = SettingsReport {
-        defaulted: default_map.keys().filter(|k| !file_map.contains_key(*k)).cloned().collect(),
+        defaulted: default_map
+            .keys()
+            .filter(|k| !file_map.contains_key(*k) && !is_optional_setting(k))
+            .cloned()
+            .collect(),
         unknown: file_map.keys().filter(|k| !default_map.contains_key(*k)).cloned().collect(),
         retyped: default_map
             .iter()
@@ -890,6 +919,38 @@ mod tests {
         assert!(r.unknown.iter().any(|k| k == ".detection.retired_knob"),
             "unknown key not reported: {:?}", r.unknown);
         assert!(!r.is_clean());
+    }
+
+    /// `output.stats_boundaries` is written only when it is on. Default
+    /// settings serialize without the key, a file without it is clean, a
+    /// file with it is clean too, and the value survives a round trip.
+    #[test]
+    fn stats_boundaries_key_is_written_only_when_on() {
+        let off = DynamoSettings::default();
+        let off_json = serde_json::to_value(&off).unwrap();
+        assert!(
+            off_json["output"].get("stats_boundaries").is_none(),
+            "default settings must serialize without output.stats_boundaries"
+        );
+        assert!(!serde_json::to_string(&off).unwrap().contains("stats_boundaries"));
+        assert!(diff(&off_json).is_clean(), "{:?}", diff(&off_json));
+        let off_back: DynamoSettings = serde_json::from_value(off_json).unwrap();
+        assert!(!off_back.output.stats_boundaries);
+
+        let mut on = DynamoSettings::default();
+        on.output.stats_boundaries = true;
+        let on_json = serde_json::to_value(&on).unwrap();
+        assert_eq!(on_json["output"]["stats_boundaries"], serde_json::json!(true));
+        assert!(diff(&on_json).is_clean(), "{:?}", diff(&on_json));
+        let on_back: DynamoSettings = serde_json::from_value(on_json).unwrap();
+        assert!(on_back.output.stats_boundaries);
+
+        // An explicit `false` in a file is read as off.
+        let mut explicit_off = serde_json::to_value(DynamoSettings::default()).unwrap();
+        explicit_off["output"]["stats_boundaries"] = serde_json::json!(false);
+        assert!(diff(&explicit_off).is_clean());
+        let explicit_back: DynamoSettings = serde_json::from_value(explicit_off).unwrap();
+        assert!(!explicit_back.output.stats_boundaries);
     }
 
     #[test]
