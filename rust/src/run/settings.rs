@@ -598,7 +598,11 @@ pub struct OutputOpts {
     /// default. The outline is computed only when this is on, as in MATLAB
     /// `computePeakStatsTable`, where it is computed only when it is in
     /// the `features` list.
-    #[serde(default)]
+    ///
+    /// The key is written to a settings file only when the option is on.
+    /// A settings file of a run without the column therefore does not
+    /// hold the key, and reads the same in a build that does not know it.
+    #[serde(default, skip_serializing_if = "is_false")]
     pub stats_boundaries: bool,
     /// SOPH histogram TIFFs (`SOPHs/<subj>_SOPHs_{power,phase}_<chan>.tiff`).
     #[serde(default = "default_true")]
@@ -708,6 +712,8 @@ pub struct OutputOpts {
 }
 
 fn default_true() -> bool { true }
+/// `skip_serializing_if` test for a flag that is written only when on.
+fn is_false(flag: &bool) -> bool { !*flag }
 fn default_figure_dpi() -> u32 { 200 }
 fn default_csv_sigfigs() -> u8 { 6 }
 
