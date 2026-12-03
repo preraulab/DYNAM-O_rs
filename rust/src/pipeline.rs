@@ -197,7 +197,14 @@ pub struct StatsCsvProvenance<'a> {
 /// extent columns `bbox_width_s` / `bbox_height_Hz` have no column because
 /// they are identical to `Duration` / `Bandwidth` (same `n_pixels * bin
 /// size`), so only the top-left corner of the bounding box is written. The
-/// variable-length columns (HeightData, Boundaries) are not written either.
+/// variable-length column HeightData is never written.
+///
+/// `with_boundaries` appends the optional `Boundaries` column after the 14
+/// canonical ones (see [`BOUNDARIES_COLUMN`] and [`boundaries_cell`]). It
+/// needs one outline per peak in `peaks.boundaries_xy`, which the
+/// extraction fills when `ExtractParams::with_boundaries` is on. With
+/// `with_boundaries` off the file is the same bytes whether or not the
+/// outlines were traced.
 ///
 /// Three trailing per-peak columns are appended beyond MATLAB's base
 /// `stats_table` so downstream views (the TF-peak scatter) are
@@ -210,16 +217,43 @@ pub struct StatsCsvProvenance<'a> {
 ///   * `SOphase`: `computePeakSOphase`, SO-phase at PeakTime, rad.
 /// Callers without staging (the bare extract CLI) pass empty slices.
 /// Those rows then carry stage `0` and `NaN` SO-power/phase.
+#[allow(clippy::too_many_arguments)]
 pub fn write_stats_csv(
     peaks: &SegmentPeaks,
     peak_sopower: &[f64],
     peak_sophase: &[f64],
     peak_stage: &[u8],
     prec: StatsCsvPrecision,
+    with_boundaries: bool,
     prov: Option<&StatsCsvProvenance>,
     path: &std::path::Path,
 ) -> std::io::Result<()> {
     use std::io::Write;
+    // Check the outlines before the file is created, so a caller that asks
+    // for the column without having traced them leaves no partial file.
+    if with_boundaries {
+        if peaks.boundaries_xy.len() != peaks.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "the Boundaries column needs one outline per peak: {} peaks, {} outlines",
+                    peaks.len(),
+                    peaks.boundaries_xy.len()
+                ),
+            ));
+        }
+        for outline_xy in &peaks.boundaries_xy {
+            if outline_xy.len() % 2 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "a peak outline has {} values, expected (time, frequency) pairs",
+                        outline_xy.len()
+                    ),
+                ));
+            }
+        }
+    }
     let file = std::fs::File::create(path)?;
     let mut writer = std::io::BufWriter::new(file);
     // Provenance preamble (format 3). `None` emits the bare format-2 file
@@ -240,10 +274,14 @@ pub fn write_stats_csv(
             }
         }
     }
-    writeln!(
+    write!(
         writer,
         "PeakTime,PeakFrequency,Duration,Bandwidth,Height,Volume,SegmentNum,Area,Peakiness,bbox_tl_s,bbox_tl_Hz,PeakStage,SOpower,SOphase"
     )?;
+    if with_boundaries {
+        write!(writer, ",{}", BOUNDARIES_COLUMN)?;
+    }
+    writeln!(writer)?;
     // Every float column rounds to its column-class significant figures.
     // `Display` then picks the shortest round-trippable text so
     // `1.000000000003638 → 1`. Integer columns stay untouched. NaN / ±∞
@@ -258,7 +296,7 @@ pub fn write_stats_csv(
         // of its own.
         let bbox_time_tl = peaks.bbox[i * 4];
         let bbox_freq_tl = peaks.bbox[i * 4 + 1];
-        writeln!(
+        write!(
             writer,
             "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             round_time(peaks.peak_time[i]),
@@ -276,8 +314,60 @@ pub fn write_stats_csv(
             round_sig(peak_sopower.get(i).copied().unwrap_or(f64::NAN), prec.sopower_sigfigs),
             round_phase(peak_sophase.get(i).copied().unwrap_or(f64::NAN)),
         )?;
+        if with_boundaries {
+            let cell = boundaries_cell(&peaks.boundaries_xy[i], prec.time_sigfigs, prec.freq_sigfigs);
+            write!(writer, ",{}", cell)?;
+        }
+        writeln!(writer)?;
     }
     Ok(())
+}
+
+/// Name of the optional stats-table column that holds the traced outline
+/// of each TF-peak. It follows the 14 canonical columns. Readers find
+/// columns by header name, so a file with this column and a file without
+/// it are both format [`STATS_CSV_FORMAT`].
+pub const BOUNDARIES_COLUMN: &str = "Boundaries";
+
+/// The text of one `Boundaries` cell: a JSON array of `[time_s, freq_Hz]`
+/// points inside double quotes, `"[[t1,f1],[t2,f2],...]"`. An empty outline
+/// is `"[]"`. `outline_xy` is the interleaved list `[t1, f1, t2, f2, ...]`
+/// of `SegmentPeaks::boundaries_xy`. Times are rounded to `time_sigfigs`
+/// and frequencies to `freq_sigfigs` significant figures, the same rounding
+/// the `PeakTime` and `PeakFrequency` columns get. A value that is not
+/// finite is written as `null`, because JSON has no NaN or infinity.
+///
+/// The JSON text holds no double quote, so the quoted CSV field needs no
+/// escaping.
+pub fn boundaries_cell(outline_xy: &[f64], time_sigfigs: u8, freq_sigfigs: u8) -> String {
+    let mut cell = String::with_capacity(outline_xy.len() * 8 + 4);
+    cell.push_str("\"[");
+    for (point_index, point) in outline_xy.chunks_exact(2).enumerate() {
+        if point_index > 0 {
+            cell.push(',');
+        }
+        cell.push('[');
+        push_json_number(&mut cell, round_sig(point[0], time_sigfigs));
+        cell.push(',');
+        push_json_number(&mut cell, round_sig(point[1], freq_sigfigs));
+        cell.push(']');
+    }
+    cell.push_str("]\"");
+    cell
+}
+
+/// Append one number of a `Boundaries` cell to `cell`. A finite value is
+/// written as the shortest text that reads back to the same `f64`, as the
+/// other float columns are. A value that is not finite is written as
+/// `null`.
+fn push_json_number(cell: &mut String, value: f64) {
+    use std::fmt::Write;
+    if value.is_finite() {
+        // Writing to a String cannot fail.
+        let _ = write!(cell, "{}", value);
+    } else {
+        cell.push_str("null");
+    }
 }
 
 /// Minimum significant figures the time columns need at sample rate `fs` so
@@ -364,14 +454,14 @@ mod tests {
         let bare = dir.join("bare.csv");
         let stamped = dir.join("stamped.csv");
         let prec = StatsCsvPrecision::default();
-        write_stats_csv(&peaks, &sopow, &soph, &stage, prec, None, &bare).unwrap();
+        write_stats_csv(&peaks, &sopow, &soph, &stage, prec, false, None, &bare).unwrap();
         let prov = StatsCsvProvenance {
             writer: "dynamo-rs-bin",
             writer_version: crate::build_info::VERSION,
             subject_id: Some("S001"),
             semantics: Some(4),
         };
-        write_stats_csv(&peaks, &sopow, &soph, &stage, prec, Some(&prov), &stamped).unwrap();
+        write_stats_csv(&peaks, &sopow, &soph, &stage, prec, false, Some(&prov), &stamped).unwrap();
 
         let bare_txt = std::fs::read_to_string(&bare).unwrap();
         let stamped_txt = std::fs::read_to_string(&stamped).unwrap();
@@ -392,6 +482,101 @@ mod tests {
         assert_eq!(preamble[5], "# semantics: 4");
         assert_eq!(preamble[6], "# subjectID: S001");
         assert_eq!(preamble.len(), 7);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two outlines for the two fixture peaks: a closed triangle and a
+    /// closed square, as interleaved (time, frequency) pairs.
+    fn two_peak_fixture_with_outlines() -> (crate::extract_pipeline::SegmentPeaks, Vec<f64>, Vec<f64>, Vec<u8>) {
+        let (mut peaks, sopow, soph, stage) = two_peak_fixture();
+        peaks.boundaries_xy = vec![
+            vec![12.0, 10.5, 12.123456789, 11.123456789, 13.0, 10.5, 12.0, 10.5],
+            vec![299.5, 13.0, 300.5, 13.0, 300.5, 14.0, 299.5, 14.0, 299.5, 13.0],
+        ];
+        (peaks, sopow, soph, stage)
+    }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dynamo_stats_{}_{}", tag, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// With the option off the file does not depend on whether the outlines
+    /// were traced. With it on, every line keeps its text and gains one
+    /// field: `,Boundaries` on the header and the quoted outline on a row.
+    #[test]
+    fn boundaries_column_is_appended_and_changes_nothing_else() {
+        let (plain_peaks, sopow, soph, stage) = two_peak_fixture();
+        let (traced_peaks, _, _, _) = two_peak_fixture_with_outlines();
+        let dir = scratch_dir("boundaries");
+        let prec = StatsCsvPrecision::default();
+        let prov = StatsCsvProvenance {
+            writer: "dynamo-rs-bin",
+            writer_version: crate::build_info::VERSION,
+            subject_id: Some("S001"),
+            semantics: Some(4),
+        };
+        let plain = dir.join("plain.csv");
+        let traced_off = dir.join("traced_off.csv");
+        let traced_on = dir.join("traced_on.csv");
+        write_stats_csv(&plain_peaks, &sopow, &soph, &stage, prec, false, Some(&prov), &plain).unwrap();
+        write_stats_csv(&traced_peaks, &sopow, &soph, &stage, prec, false, Some(&prov), &traced_off).unwrap();
+        write_stats_csv(&traced_peaks, &sopow, &soph, &stage, prec, true, Some(&prov), &traced_on).unwrap();
+
+        let plain_txt = std::fs::read_to_string(&plain).unwrap();
+        let traced_off_txt = std::fs::read_to_string(&traced_off).unwrap();
+        let traced_on_txt = std::fs::read_to_string(&traced_on).unwrap();
+        assert_eq!(plain_txt, traced_off_txt, "option off must not depend on the traced outlines");
+
+        let expected_cells = [
+            "\"[[12,10.5],[12.123457,11.1235],[13,10.5],[12,10.5]]\"",
+            "\"[[299.5,13],[300.5,13],[300.5,14],[299.5,14],[299.5,13]]\"",
+        ];
+        let plain_lines: Vec<&str> = plain_txt.lines().collect();
+        let on_lines: Vec<&str> = traced_on_txt.lines().collect();
+        assert_eq!(plain_lines.len(), on_lines.len());
+        let mut data_row = 0usize;
+        let mut header_seen = false;
+        for (plain_line, on_line) in plain_lines.iter().zip(&on_lines) {
+            if plain_line.starts_with('#') {
+                assert_eq!(plain_line, on_line, "the preamble does not change");
+            } else if !header_seen {
+                assert_eq!(*on_line, format!("{plain_line},{BOUNDARIES_COLUMN}"));
+                header_seen = true;
+            } else {
+                assert_eq!(*on_line, format!("{plain_line},{}", expected_cells[data_row]));
+                data_row += 1;
+            }
+        }
+        assert_eq!(data_row, 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An empty outline is `"[]"`, a value that is not finite is `null`,
+    /// and every cell is valid JSON inside its quotes.
+    #[test]
+    fn boundaries_cell_is_quoted_json() {
+        assert_eq!(boundaries_cell(&[], 8, 6), "\"[]\"");
+        let cell = boundaries_cell(&[1.5, f64::NAN, 2.0, 3.25], 8, 6);
+        assert_eq!(cell, "\"[[1.5,null],[2,3.25]]\"");
+        let json_text = &cell[1..cell.len() - 1];
+        let parsed: serde_json::Value = serde_json::from_str(json_text).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 2);
+    }
+
+    /// Asking for the column without one outline per peak is an error, and
+    /// no file is left behind.
+    #[test]
+    fn boundaries_column_needs_one_outline_per_peak() {
+        let (mut peaks, sopow, soph, stage) = two_peak_fixture();
+        peaks.boundaries_xy.clear();
+        let dir = scratch_dir("boundaries_missing");
+        let path = dir.join("missing.csv");
+        let prec = StatsCsvPrecision::default();
+        let result = write_stats_csv(&peaks, &sopow, &soph, &stage, prec, true, None, &path);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!path.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

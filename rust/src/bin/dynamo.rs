@@ -63,6 +63,10 @@ struct ExtractArgs {
     /// (Optional) also write the F×T int64 label image as .npy.
     #[arg(long)]
     labels_out: Option<PathBuf>,
+    /// Add the optional `Boundaries` column to the stats CSV: the traced
+    /// outline of each TF-peak as (time, frequency) points.
+    #[arg(long)]
+    boundaries: bool,
 
     // ------- ExtractParams overrides (defaults match runDYNAMO). -------
     /// Segment length in seconds.
@@ -150,7 +154,7 @@ fn run_extract(args: ExtractArgs) -> Result<(), Box<dyn std::error::Error>> {
         ht_db_min: defaults.ht_db_min,
         expand_labels_distance: args.expand_labels_distance,
         with_height_data: true,
-        with_boundaries: true,
+        with_boundaries: args.boundaries,
     };
 
     let (peaks, labels) = run_extract_from_spectrogram(
@@ -171,7 +175,7 @@ fn run_extract(args: ExtractArgs) -> Result<(), Box<dyn std::error::Error>> {
         // computation-semantics number to stamp.
         semantics: None,
     };
-    write_stats_csv(&peaks, &[], &[], &[], precision, Some(&provenance), &args.out)?;
+    write_stats_csv(&peaks, &[], &[], &[], precision, args.boundaries, Some(&provenance), &args.out)?;
     eprintln!("wrote {}", args.out.display());
 
     if let Some(labels_path) = &args.labels_out {

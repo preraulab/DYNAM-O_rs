@@ -271,6 +271,14 @@ bisect is always attributable to an exact kernel build:
 PeakTime,PeakFrequency,...
 ```
 
+`--boundaries` adds the optional `Boundaries` column after the 14
+canonical ones: the traced outline of each TF-peak as a quoted JSON list
+of `[time_s, freq_Hz]` points, `"[[t1,f1],[t2,f2],...]"`. The column is
+off by default, and the other columns are the same bytes either way. The
+file stays format 3, because readers find columns by header name. In a
+settings file the option is `output.stats_boundaries`, a key that is
+written only when it is on.
+
 **It does not read EDFs**, compute the spectrogram, subtract a baseline,
 refine peaks, or build SO-power / SO-phase histograms. Producing the three
 input arrays is the caller's problem. Everything upstream and downstream of
