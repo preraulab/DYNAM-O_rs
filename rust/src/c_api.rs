@@ -377,6 +377,8 @@ pub unsafe extern "C" fn dynamo_extract_tfpeaks(
             freq_max,
             ht_db_min: input.ht_db_min,
             expand_labels_distance: input.expand_labels_distance,
+            with_height_data: true,
+            with_boundaries: true,
         };
 
         // Wrap the optional C callback in a Sync closure guarded by a

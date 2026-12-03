@@ -65,6 +65,10 @@ fn count_labels(a: &Array2<i64>) -> u64 {
 /// region's N pixels, unitless in [0, 1] (0 = flat plateau, 1 = spike;
 /// the N/(N-1) small-sample factor makes a spike score exactly 1).
 ///
+/// Both lists are optional (`ExtractParams::with_height_data`,
+/// `ExtractParams::with_boundaries`). A list that was not asked for holds
+/// one empty entry per peak, so its length still matches the other columns.
+///
 /// `boundaries_xy[i]` is the perimeter in **clockwise traversal order**
 /// (Moore-neighbor trace). This deliberately diverges from MATLAB's pure
 /// path, which stores perimeter pixels in column-major scan order and so
@@ -172,6 +176,15 @@ pub struct ExtractParams {
     /// (breadth-first fill out to N pixels, lower label wins ties), which is
     /// what pydynamo does (its default is 5).
     pub expand_labels_distance: u32,
+    /// Fill `SegmentPeaks::height_data` (the spectrogram value at every
+    /// pixel of each peak). When false each entry is an empty list. The
+    /// values are a second copy of most of the spectrogram, so a caller
+    /// that does not output them leaves this off.
+    pub with_height_data: bool,
+    /// Fill `SegmentPeaks::boundaries_xy` (the traced outline of each
+    /// peak). When false each entry is an empty list and no outline is
+    /// traced.
+    pub with_boundaries: bool,
 }
 
 /// Stride-downsample a 2-D array: `out = arr[::f_stride, ::t_stride]`.
@@ -492,6 +505,8 @@ fn compute_peak_props_from_trim(
     stimes: ArrayView1<f64>,
     sfreqs: ArrayView1<f64>,
     segment_num: f64,
+    with_height_data: bool,
+    with_boundaries: bool,
 ) -> SegmentPeaks {
     let (h, w) = trim_labels.dim();
     debug_assert_eq!(spect.dim(), (h, w));
@@ -568,7 +583,11 @@ fn compute_peak_props_from_trim(
                 e.c_max = c;
             }
             e.pixel_count += 1;
-            e.pixel_values.push(v);
+            // The per-pixel values feed only the optional HeightData list.
+            // Every statistic above is accumulated without them.
+            if with_height_data {
+                e.pixel_values.push(v);
+            }
         }
     }
     // Sort by label id for determinism.
@@ -621,11 +640,16 @@ fn compute_peak_props_from_trim(
         // Moore-neighbor trace from the column-major-first in-region pixel
         // that produces clockwise-ordered perimeter coords suitable for direct
         // plot()-as-polyline (interleaved t, f).
-        let trace = moore_trace(trim_labels, k, a.start_r, a.start_c);
-        let mut bxy: Vec<f64> = Vec::with_capacity(trace.len() * 2);
-        for (tr, tc) in trace {
-            bxy.push(tc as f64 * d_time + t0);
-            bxy.push(tr as f64 * d_freq + f0);
+        // The outline is traced only when the caller asked for it. An
+        // empty list keeps `boundaries_xy` aligned with the other columns.
+        let mut bxy: Vec<f64> = Vec::new();
+        if with_boundaries {
+            let trace = moore_trace(trim_labels, k, a.start_r, a.start_c);
+            bxy.reserve(trace.len() * 2);
+            for (tr, tc) in trace {
+                bxy.push(tc as f64 * d_time + t0);
+                bxy.push(tr as f64 * d_freq + f0);
+            }
         }
 
         out.peak_time.push(peak_time);
@@ -801,6 +825,7 @@ pub fn extract_tfpeaks_segment(
     // 7) Peak properties.
     let peaks = compute_peak_props_from_trim(
         trimmed_i64.view(), spect, stimes, sfreqs, segment_num,
+        params.with_height_data, params.with_boundaries,
     );
 
     // 8) Build the per-segment label image whose labels align with the
@@ -1303,6 +1328,8 @@ mod tests {
             bw_min: 2.0, bw_max: 15.0,
             freq_min: 0.0, freq_max: 40.0,
             ht_db_min: 7.0, expand_labels_distance: 5,
+            with_height_data: true,
+            with_boundaries: true,
         };
         let kept = filter_indices(&p, &params);
         // Height=100 → pow2db = 20 dB > 7 dB ✓; dur 1.0 > dur_min 0.5 ✓;
@@ -1330,6 +1357,8 @@ mod tests {
             freq_min: 0.0, freq_max: f64::INFINITY,
             ht_db_min: f64::NEG_INFINITY,
             expand_labels_distance: 5,
+            with_height_data: true,
+            with_boundaries: true,
         };
 
         let time_err = match extract_tfpeaks(
@@ -1409,11 +1438,42 @@ mod tests {
             freq_min: 0.0, freq_max: f64::INFINITY,
             ht_db_min: f64::NEG_INFINITY,
             expand_labels_distance: 5,
+            with_height_data: true,
+            with_boundaries: true,
         };
 
         let (peaks, labels) = extract_tfpeaks(
             spect.view(), stimes.view(), sfreqs.view(), None, &params, None, None,
         ).expect("extract_tfpeaks failed");
+
+        // With the two optional lists off, every other column and the label
+        // image are the same to the bit, and each list holds one empty entry
+        // per peak.
+        let mut params_without_lists = params;
+        params_without_lists.with_height_data = false;
+        params_without_lists.with_boundaries = false;
+        let (peaks_without_lists, labels_without_lists) = extract_tfpeaks(
+            spect.view(), stimes.view(), sfreqs.view(), None, &params_without_lists, None, None,
+        ).expect("extract_tfpeaks failed");
+        assert_eq!(labels_without_lists, labels);
+        let bits = |values: &[f64]| -> Vec<u64> { values.iter().map(|v| v.to_bits()).collect() };
+        assert_eq!(bits(&peaks_without_lists.peak_time), bits(&peaks.peak_time));
+        assert_eq!(bits(&peaks_without_lists.peak_freq), bits(&peaks.peak_freq));
+        assert_eq!(bits(&peaks_without_lists.duration), bits(&peaks.duration));
+        assert_eq!(bits(&peaks_without_lists.bandwidth), bits(&peaks.bandwidth));
+        assert_eq!(bits(&peaks_without_lists.height), bits(&peaks.height));
+        assert_eq!(bits(&peaks_without_lists.volume), bits(&peaks.volume));
+        assert_eq!(bits(&peaks_without_lists.segment_num), bits(&peaks.segment_num));
+        assert_eq!(bits(&peaks_without_lists.bbox), bits(&peaks.bbox));
+        assert_eq!(bits(&peaks_without_lists.area), bits(&peaks.area));
+        assert_eq!(bits(&peaks_without_lists.peakiness), bits(&peaks.peakiness));
+        assert_eq!(peaks_without_lists.height_data.len(), peaks.len());
+        assert_eq!(peaks_without_lists.boundaries_xy.len(), peaks.len());
+        assert!(peaks_without_lists.height_data.iter().all(|values| values.is_empty()));
+        assert!(peaks_without_lists.boundaries_xy.iter().all(|points| points.is_empty()));
+        // With the lists on, every peak has its pixel values and an outline.
+        assert!(peaks.height_data.iter().all(|values| !values.is_empty()));
+        assert!(peaks.boundaries_xy.iter().all(|points| !points.is_empty() && points.len() % 2 == 0));
 
         // Shape matches the input spect.
         assert_eq!(labels.dim(), (n_f, n_t));
@@ -1497,6 +1557,8 @@ mod tests {
             freq_min: 0.0, freq_max: f64::INFINITY,
             ht_db_min: f64::NEG_INFINITY,
             expand_labels_distance: 5,
+            with_height_data: true,
+            with_boundaries: true,
         };
         let always_cancel: &(dyn Fn() -> bool + Sync) = &|| true;
         let r = extract_tfpeaks(
