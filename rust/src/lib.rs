@@ -1319,6 +1319,36 @@ mod python {
         Ok(array.as_array().iter().copied().collect())
     }
 
+    /// The per-peak outlines of a `peaks` dict (`peaks["Boundaries"]`, a
+    /// sequence of (n_points, 2) arrays of (time_s, freq_Hz) rows), as the
+    /// interleaved `[t1, f1, t2, f2, ...]` lists of
+    /// `SegmentPeaks::boundaries_xy`.
+    fn peak_outlines(peaks: &Bound<'_, pyo3::types::PyDict>) -> PyResult<Vec<Vec<f64>>> {
+        let item = peaks.get_item("Boundaries")?.ok_or_else(|| {
+            pyo3::exceptions::PyKeyError::new_err(
+                "peaks is missing 'Boundaries', which output.stats_boundaries asks for",
+            )
+        })?;
+        let mut outlines = Vec::new();
+        for outline in item.iter()? {
+            let array: PyReadonlyArray2<'_, f64> = outline?.extract()?;
+            let view = array.as_array();
+            if view.ncols() != 2 {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "a peak outline has {} columns, expected (time, frequency)",
+                    view.ncols()
+                )));
+            }
+            let mut outline_xy = Vec::with_capacity(2 * view.nrows());
+            for point in view.rows() {
+                outline_xy.push(point[0]);
+                outline_xy.push(point[1]);
+            }
+            outlines.push(outline_xy);
+        }
+        Ok(outlines)
+    }
+
     /// fit_paramfits(sopower_hist, sophase_hist, sopower_bins, sophase_bins,
     ///               freq_bins, opts_json=None, peaks=None,
     ///               baseline=None, baseline_freqs=None)
@@ -1701,6 +1731,20 @@ mod python {
         peaks.set_item("PeakStage", arr1(py, &peak_stage))?;
         peaks.set_item("SOpower", arr1(py, &out.peak_sopower))?;
         peaks.set_item("SOphase", arr1(py, &out.peak_sophase))?;
+        // The optional outline column, present only when
+        // `output.stats_boundaries` is on: one (n_points, 2) array of
+        // (time_s, freq_Hz) rows per peak.
+        if settings.output.stats_boundaries {
+            let mut outlines: Vec<Bound<'py, numpy::PyArray2<f64>>> = Vec::with_capacity(n_peaks);
+            for outline_xy in &stats.boundaries_xy {
+                let n_points = outline_xy.len() / 2;
+                let outline = ndarray::Array2::from_shape_vec((n_points, 2), outline_xy.clone())
+                    .map_err(|e| pyo3::exceptions::PyValueError::new_err(
+                        format!("peak outline shape: {}", e)))?;
+                outlines.push(outline.into_pyarray_bound(py));
+            }
+            peaks.set_item("Boundaries", outlines)?;
+        }
         dict.set_item("peaks", peaks)?;
         dict.set_item(
             "peak_in_hist",
@@ -1839,6 +1883,11 @@ mod python {
     /// returns, with the run's `fs`) with the kernel's writer, the one the
     /// DYNAM-O app uses: same columns, precision rules and preamble,
     /// including the `# semantics:` line.
+    ///
+    /// When `output.stats_boundaries` is on in `settings_json`, the table
+    /// gets the optional `Boundaries` column from `peaks["Boundaries"]`
+    /// (one (n_points, 2) array of (time_s, freq_Hz) rows per peak, as
+    /// `run_dynamo` returns it under the same settings).
     #[pyfunction]
     #[pyo3(signature = (path, peaks, fs, settings_json=None, writer="pydynamo",
                         writer_version="", subject_id=""))]
@@ -1878,6 +1927,11 @@ mod python {
             bbox,
             area: column("Area")?,
             peakiness: column("Peakiness")?,
+            boundaries_xy: if settings.output.stats_boundaries {
+                peak_outlines(&peaks)?
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         };
         let o = &settings.output;
@@ -1904,6 +1958,7 @@ mod python {
             &column("SOphase")?,
             &peak_stage,
             precision,
+            settings.output.stats_boundaries,
             Some(&provenance),
             std::path::Path::new(path),
         )
