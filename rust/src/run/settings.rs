@@ -593,6 +593,13 @@ pub struct OutputOpts {
     /// Peak-stats table CSV (`TFpeaks/<subj>_stats_table_<chan>.csv`).
     #[serde(default = "default_true")]
     pub write_csv: bool,
+    /// Add the optional `Boundaries` column to the peak-stats table: the
+    /// traced outline of each TF-peak as (time, frequency) points. Off by
+    /// default. The outline is computed only when this is on, as in MATLAB
+    /// `computePeakStatsTable`, where it is computed only when it is in
+    /// the `features` list.
+    #[serde(default)]
+    pub stats_boundaries: bool,
     /// SOPH histogram TIFFs (`SOPHs/<subj>_SOPHs_{power,phase}_<chan>.tiff`).
     #[serde(default = "default_true")]
     pub write_sophs: bool,
@@ -708,6 +715,7 @@ impl Default for OutputOpts {
     fn default() -> Self {
         Self {
             write_csv: true,
+            stats_boundaries: false,
             write_sophs: true,
             write_aux: true,
             write_tiff: true,

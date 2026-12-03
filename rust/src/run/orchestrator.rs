@@ -357,8 +357,11 @@ fn extract_params(
         freq_max: f64::INFINITY,
         ht_db_min: f64::NEG_INFINITY,
         expand_labels_distance: 0, // MATLAB-paint (default)
+        // A run never stores the per-pixel values of a peak: they are the
+        // spectrogram inside the peak's outline. The outline is traced only
+        // when the stats table is asked to carry it.
         with_height_data: false,
-        with_boundaries: false,
+        with_boundaries: settings.output.stats_boundaries,
     }
 }
 
@@ -604,7 +607,10 @@ pub fn prepare_pass2_input(
     //    filterStatsTable still gets applied on the peaks below — but the
     //    label image we hand to pass-2 retains every region.
     let trim_shift_1 = compute_global_trim_shift(pass1.spect, Some(baseline_1d.view()));
-    let params1 = extract_params(settings, &pass1.mtm, None, None, trim_shift_1);
+    let mut params1 = extract_params(settings, &pass1.mtm, None, None, trim_shift_1);
+    // Pass 1 hands only its label image to pass 2. Its peak table is
+    // discarded, so it never builds the optional lists.
+    params1.with_boundaries = false;
     if std::env::var("TFPEAKS_DEBUG").is_ok() {
         eprintln!("[tfdbg] === pass 1 watershed ===");
     }
