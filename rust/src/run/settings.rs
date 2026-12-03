@@ -600,12 +600,6 @@ pub struct OutputOpts {
     /// the `features` list.
     #[serde(default)]
     pub stats_boundaries: bool,
-    /// Add the optional `HeightData` column to the peak-stats table: the
-    /// spectrogram value at every pixel of each TF-peak. Off by default,
-    /// and computed only when on. The column holds most of the spectrogram
-    /// as text, so the table becomes very large.
-    #[serde(default)]
-    pub stats_height_data: bool,
     /// SOPH histogram TIFFs (`SOPHs/<subj>_SOPHs_{power,phase}_<chan>.tiff`).
     #[serde(default = "default_true")]
     pub write_sophs: bool,
@@ -722,7 +716,6 @@ impl Default for OutputOpts {
         Self {
             write_csv: true,
             stats_boundaries: false,
-            stats_height_data: false,
             write_sophs: true,
             write_aux: true,
             write_tiff: true,
