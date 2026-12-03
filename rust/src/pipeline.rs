@@ -46,6 +46,8 @@ pub fn default_extract_params() -> ExtractParams {
         freq_max: f64::INFINITY,
         ht_db_min: f64::NEG_INFINITY,
         expand_labels_distance: 0, // MATLAB paint
+        with_height_data: true,
+        with_boundaries: true,
     }
 }
 
