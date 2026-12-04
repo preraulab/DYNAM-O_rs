@@ -64,6 +64,7 @@ use ndarray::{Array2, ArrayView2};
 use nalgebra::DMatrix;
 
 use super::bounded_lm::{run_bounded_lm, ResidualsAndJacobian};
+use crate::parallel::*;
 use super::{Gof, ParamFitError, ParamFitOut};
 
 /// Parameters per mode: amp, fmean, fstd, phasepref, recikappa, theta.
@@ -153,24 +154,18 @@ impl<'a> ResidualsAndJacobian for VmGaussProblem<'a> {
 
     fn jacobian(&self, params: &[f64], out: &mut DMatrix<f64>) {
         // Numerical Jacobian by central differences (the module docs say
-        // why it is not analytic).
+        // why it is not analytic). A column depends only on `params` and on
+        // its own parameter index, so the columns are computed on separate
+        // threads and then copied into `out`.
         let n_p = self.n_params();
         let n_r = self.n_residuals();
-        let mut r_plus  = vec![0.0_f64; n_r];
-        let mut r_minus = vec![0.0_f64; n_r];
-        let mut p = params.to_vec();
-        for j in 0..n_p {
-            let v = params[j];
-            // Step: 1e-6 of the parameter's magnitude, and never below 1e-6.
-            let h = 1e-6_f64.max(v.abs() * 1e-6);
-            p[j] = v + h;
-            self.residuals(&p, &mut r_plus);
-            p[j] = v - h;
-            self.residuals(&p, &mut r_minus);
-            p[j] = v;
-            let inv_2h = 0.5 / h;
+        let columns: Vec<Vec<f64>> = (0..n_p)
+            .into_par_iter()
+            .map(|j| self.jacobian_column(params, j))
+            .collect();
+        for (j, column) in columns.iter().enumerate() {
             for i in 0..n_r {
-                out[(i, j)] = (r_plus[i] - r_minus[i]) * inv_2h;
+                out[(i, j)] = column[i];
             }
         }
     }
@@ -181,6 +176,30 @@ impl<'a> ResidualsAndJacobian for VmGaussProblem<'a> {
 
     fn n_residuals(&self) -> usize {
         self.x_grid.len() * self.y_grid.len()
+    }
+}
+
+impl<'a> VmGaussProblem<'a> {
+    /// Column `j` of the Jacobian: the central difference of the residuals
+    /// with parameter `j` moved up and down by one step.
+    fn jacobian_column(&self, params: &[f64], j: usize) -> Vec<f64> {
+        let n_r = self.n_residuals();
+        let mut r_plus = vec![0.0_f64; n_r];
+        let mut r_minus = vec![0.0_f64; n_r];
+        let mut p = params.to_vec();
+        let v = params[j];
+        // Step: 1e-6 of the parameter's magnitude, and never below 1e-6.
+        let h = 1e-6_f64.max(v.abs() * 1e-6);
+        p[j] = v + h;
+        self.residuals(&p, &mut r_plus);
+        p[j] = v - h;
+        self.residuals(&p, &mut r_minus);
+        let inv_2h = 0.5 / h;
+        let mut column = vec![0.0_f64; n_r];
+        for i in 0..n_r {
+            column[i] = (r_plus[i] - r_minus[i]) * inv_2h;
+        }
+        column
     }
 }
 
@@ -436,6 +455,75 @@ mod tests {
                 planted[3]);
             assert!(out.gof.adjrsquare > 0.9999,
                 "{label}: seam-crossing adjusted R² too low: {}", out.gof.adjrsquare);
+        }
+    }
+
+    #[test]
+    fn jacobian_matches_one_thread_central_differences() {
+        // Three modes on a grid with a few cells that are not finite. The
+        // Jacobian must be the bits of a plain loop over the parameters.
+        let n_modes = 3;
+        let x_grid: Vec<f64> = (0..24).map(|i| -3.0 + 0.25 * i as f64).collect();
+        let y_grid: Vec<f64> = (0..17).map(|i| 4.0 + 0.75 * i as f64).collect();
+        let params: Vec<f64> = vec![
+            1.0, 0.6, 0.3,        // amp
+            7.0, 11.0, 14.5,      // fmean
+            1.2, 2.0, 0.9,        // fstd
+            0.4, -1.1, 2.3,       // phasepref
+            0.8, 1.4, 0.6,        // recikappa
+            0.05, -0.2, 0.0,      // theta (one exactly zero)
+            0.02, 0.5, 0.01,      // background
+        ];
+        for &unit_row in &[false, true] {
+            let truth = eval_model(&params, n_modes, &x_grid, &y_grid, unit_row);
+            let mut z_data: Vec<f64> = truth.iter().map(|v| v * 1.01 + 0.001).collect();
+            z_data[5] = f64::NAN;
+            z_data[100] = f64::INFINITY;
+            let finite_mask: Vec<bool> = z_data.iter().map(|v| v.is_finite()).collect();
+            let problem = VmGaussProblem {
+                n_modes,
+                x_grid: &x_grid,
+                y_grid: &y_grid,
+                z_data: &z_data,
+                finite_mask: &finite_mask,
+                unit_row,
+            };
+            let n_p = problem.n_params();
+            let n_r = problem.n_residuals();
+
+            let mut found = DMatrix::<f64>::zeros(n_r, n_p);
+            problem.jacobian(&params, &mut found);
+
+            // Plain loop: one parameter at a time, restored after its column.
+            let mut expected = DMatrix::<f64>::zeros(n_r, n_p);
+            let mut r_plus = vec![0.0_f64; n_r];
+            let mut r_minus = vec![0.0_f64; n_r];
+            let mut p = params.clone();
+            for j in 0..n_p {
+                let v = params[j];
+                let h = 1e-6_f64.max(v.abs() * 1e-6);
+                p[j] = v + h;
+                problem.residuals(&p, &mut r_plus);
+                p[j] = v - h;
+                problem.residuals(&p, &mut r_minus);
+                p[j] = v;
+                let inv_2h = 0.5 / h;
+                for i in 0..n_r {
+                    expected[(i, j)] = (r_plus[i] - r_minus[i]) * inv_2h;
+                }
+            }
+            for j in 0..n_p {
+                for i in 0..n_r {
+                    assert_eq!(
+                        found[(i, j)].to_bits(),
+                        expected[(i, j)].to_bits(),
+                        "unit_row={} row {} column {}",
+                        unit_row,
+                        i,
+                        j
+                    );
+                }
+            }
         }
     }
 }
