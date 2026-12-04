@@ -1141,6 +1141,11 @@ fn run_dynamo_impl(
     }
     let t_trim_arr = Array1::from(t_trim);
 
+    // The summary spectrogram at the end of the run needs its own taper
+    // set. Solving for it starts now on a worker thread, beside artifact
+    // detection.
+    crate::run::soph_build::start_summary_tapers(data_trim.len(), fs);
+
     // 2. Artifact detection.
     report("detecting artifacts", 0.005);
     check_cancel()?;
