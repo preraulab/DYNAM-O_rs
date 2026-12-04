@@ -28,6 +28,7 @@
 //! `slope_test=false`).
 
 use crate::filter_design::cheby1_sos;
+use crate::parallel::*;
 use crate::signal::{hilbert, movmean, sosfiltfilt};
 use multitaper_rs::dpss::dpss_tapers;
 use multitaper_rs::{compute_spectrogram, DetrendMode, SpectrogramParams, Weighting};
@@ -202,12 +203,93 @@ pub fn flat_tolerance(data: &[f64]) -> f64 {
 ///
 /// The test `movmedian_two_heap_matches_fenwick` checks it bit for bit
 /// against the Fenwick-tree reference `movmedian_fenwick`.
+///
+/// A long signal is cut into blocks of output samples and the blocks run
+/// on separate threads (`movmedian_in_blocks`), when the signal allows it
+/// (`movmedian_blocks_are_independent`). Otherwise one sweep computes the
+/// whole signal.
 fn movmedian(x: &[f64], win: usize) -> Vec<f64> {
-    movmedian_two_heap(x, win)
+    let block_len = win.saturating_mul(MOVMEDIAN_BLOCK_WINDOWS).max(MOVMEDIAN_MIN_BLOCK_LEN);
+    if x.len() > block_len && movmedian_blocks_are_independent(x) {
+        movmedian_in_blocks(x, win, block_len)
+    } else {
+        movmedian_two_heap(x, win)
+    }
+}
+
+/// A block of the moving median holds this many window lengths of output
+/// samples. Each block first loads one window of samples that it shares
+/// with its neighbor, so a larger factor wastes less work and a smaller one
+/// gives more blocks to spread over threads.
+const MOVMEDIAN_BLOCK_WINDOWS: usize = 4;
+
+/// Shortest block of the moving median, in samples. Below this a block is
+/// not worth a thread.
+const MOVMEDIAN_MIN_BLOCK_LEN: usize = 16_384;
+
+/// True when the moving median of `x` can be computed block by block with
+/// the same bits as one sweep over the whole signal.
+///
+/// The two-heap sweep carries its heaps from one sample to the next, so in
+/// general its output depends on the samples it has already seen. When
+/// every value has one place in the ordering, the heaps are fully
+/// determined by the samples inside the current window: the low heap holds
+/// the smaller half, the high heap the larger half, and the median is read
+/// from their tops. A block that starts with fresh heaps then gives the
+/// same values as the sweep.
+///
+/// Two kinds of value break that. A NaN compares as equal to everything,
+/// so where it sits in the heaps depends on the order of arrival. And 0.0
+/// and -0.0 compare as equal but differ in bits, so which of the two is on
+/// top of a heap depends on the order of arrival as well. A signal with
+/// either one is computed in a single sweep.
+fn movmedian_blocks_are_independent(x: &[f64]) -> bool {
+    let negative_zero_bits = (-0.0f64).to_bits();
+    for &value in x {
+        if value.is_nan() || value.to_bits() == negative_zero_bits {
+            return false;
+        }
+    }
+    true
+}
+
+/// Moving median computed in blocks of `block_len` output samples, one
+/// block per thread. Same values as `movmedian_two_heap` for a signal that
+/// passes `movmedian_blocks_are_independent`.
+fn movmedian_in_blocks(x: &[f64], win: usize, block_len: usize) -> Vec<f64> {
+    let n = x.len();
+    if win <= 1 || n == 0 {
+        return x.to_vec();
+    }
+    let block_len = block_len.max(1);
+    let n_blocks = n.div_ceil(block_len);
+    let blocks: Vec<Vec<f64>> = (0..n_blocks)
+        .into_par_iter()
+        .map(|block| {
+            let first = block * block_len;
+            let end = (first + block_len).min(n);
+            movmedian_two_heap_range(x, win, first, end)
+        })
+        .collect();
+    let mut out: Vec<f64> = Vec::with_capacity(n);
+    for block in blocks {
+        out.extend_from_slice(&block);
+    }
+    out
 }
 
 /// Two-heap sliding median with lazy deletion. O(n log W).
 fn movmedian_two_heap(x: &[f64], win: usize) -> Vec<f64> {
+    if win <= 1 || x.is_empty() {
+        return x.to_vec();
+    }
+    movmedian_two_heap_range(x, win, 0, x.len())
+}
+
+/// The moving median of `x` at the output samples `first..end`, by a
+/// two-heap sweep that starts with empty heaps at `first`. Requires
+/// `win > 1` and `end <= x.len()`.
+fn movmedian_two_heap_range(x: &[f64], win: usize, first: usize, end: usize) -> Vec<f64> {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap};
 
@@ -233,9 +315,6 @@ fn movmedian_two_heap(x: &[f64], win: usize) -> Vec<f64> {
     }
 
     let n = x.len();
-    if win <= 1 || n == 0 {
-        return x.to_vec();
-    }
     let (half_l, half_r) = crate::signal::matlab_window_halves(win);
 
     // lo: max-heap (top is largest of the small half).
@@ -281,11 +360,13 @@ fn movmedian_two_heap(x: &[f64], win: usize) -> Vec<f64> {
         }
     };
 
-    let mut out = Vec::with_capacity(n);
-    let mut a: usize = 0;
-    let mut b: usize = 0;
+    // The heaps hold the samples `a..b`. They start empty at the left edge
+    // of the first window, and the first step loads that whole window.
+    let mut out = Vec::with_capacity(end.saturating_sub(first));
+    let mut a: usize = first.saturating_sub(half_l);
+    let mut b: usize = a;
 
-    for i in 0..n {
+    for i in first..end {
         let new_a = i.saturating_sub(half_l);
         let new_b = (i + half_r + 1).min(n);
 
@@ -1280,6 +1361,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Signal for the block tests: values spread over [-50, 50) with about
+    /// one sample in ten equal to `repeated`, so windows hold many ties.
+    fn block_test_signal(n: usize, repeated: f64, seed: u64) -> Vec<f64> {
+        let mut state: u64 = seed;
+        let mut next = || -> f64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / ((1u64 << 53) as f64)
+        };
+        let mut x: Vec<f64> = Vec::with_capacity(n);
+        for _ in 0..n {
+            if next() < 0.10 {
+                x.push(repeated);
+            } else {
+                // Rounded to one decimal so other values repeat too. Adding
+                // 0.0 turns a rounded -0.0 into 0.0.
+                let rounded = (next() * 1000.0 - 500.0).round() / 10.0;
+                x.push(rounded + 0.0);
+            }
+        }
+        x
+    }
+
+    fn assert_same_bits(a: &[f64], b: &[f64], what: &str) {
+        assert_eq!(a.len(), b.len(), "{}: length mismatch", what);
+        for (i, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(va.to_bits(), vb.to_bits(), "{}: mismatch at i={}: {} vs {}", what, i, va, vb);
+        }
+    }
+
+    #[test]
+    fn movmedian_in_blocks_matches_single_sweep() {
+        // Every block length, from one sample per block to one block for
+        // the whole signal, against the single sweep and the Fenwick
+        // reference. Odd and even windows, windows longer than the signal,
+        // and a last block shorter than the others.
+        let cases: &[(usize, usize)] = &[
+            (1, 2), (2, 2), (3, 5), (10, 3), (10, 4), (10, 25),
+            (257, 16), (257, 33), (1000, 100), (1000, 101), (5000, 301), (5000, 1024),
+        ];
+        for (case_index, &(n, win)) in cases.iter().enumerate() {
+            let x = block_test_signal(n, 0.0, 0xC0FFEE + case_index as u64);
+            assert!(movmedian_blocks_are_independent(&x));
+            let sweep = movmedian_two_heap(&x, win);
+            let fenwick = movmedian_fenwick(&x, win);
+            assert_same_bits(&sweep, &fenwick, &format!("sweep vs fenwick (n={}, win={})", n, win));
+            for &block_len in &[1usize, 2, 7, win, win + 1, 3 * win, n / 2 + 1, n, n + 5] {
+                let in_blocks = movmedian_in_blocks(&x, win, block_len);
+                assert_same_bits(
+                    &in_blocks,
+                    &sweep,
+                    &format!("blocks vs sweep (n={}, win={}, block_len={})", n, win, block_len),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn movmedian_in_blocks_handles_infinities() {
+        let mut x = block_test_signal(3000, 1.5, 0xABCDEF);
+        x[10] = f64::INFINITY;
+        x[11] = f64::INFINITY;
+        x[1500] = f64::NEG_INFINITY;
+        x[2999] = f64::INFINITY;
+        assert!(movmedian_blocks_are_independent(&x));
+        let sweep = movmedian_two_heap(&x, 64);
+        let in_blocks = movmedian_in_blocks(&x, 64, 200);
+        assert_same_bits(&in_blocks, &sweep, "blocks vs sweep with infinities");
+    }
+
+    #[test]
+    fn movmedian_takes_blocks_only_for_long_ordered_signals() {
+        // Long enough for several blocks at the production block length.
+        let win = 101;
+        let n = 5 * MOVMEDIAN_MIN_BLOCK_LEN + 123;
+        let clean = block_test_signal(n, 0.0, 0x51DE);
+        assert!(movmedian_blocks_are_independent(&clean));
+        assert_same_bits(&movmedian(&clean, win), &movmedian_two_heap(&clean, win), "clean signal");
+
+        // A NaN or a negative zero sends the whole signal through the
+        // single sweep, so the output is the sweep's bit for bit.
+        let mut with_nan = clean.clone();
+        with_nan[n / 3] = f64::NAN;
+        with_nan[n / 3 + 1] = f64::NAN;
+        assert!(!movmedian_blocks_are_independent(&with_nan));
+        assert_same_bits(&movmedian(&with_nan, win), &movmedian_two_heap(&with_nan, win), "signal with NaN");
+
+        let mut with_negative_zero = clean.clone();
+        with_negative_zero[n / 2] = -0.0;
+        assert!(!movmedian_blocks_are_independent(&with_negative_zero));
+        assert_same_bits(
+            &movmedian(&with_negative_zero, win),
+            &movmedian_two_heap(&with_negative_zero, win),
+            "signal with negative zero",
+        );
     }
 
     #[test]
