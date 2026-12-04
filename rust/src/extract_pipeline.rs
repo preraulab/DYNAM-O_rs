@@ -899,28 +899,16 @@ pub fn extract_tfpeaks(
     if f == 0 || t == 0 || stimes.len() < 2 {
         return Ok((SegmentPeaks::default(), Array2::<i64>::zeros((f, t))));
     }
-    // Apply baseline once up front (broadcast divide along rows).
-    let spect_owned: Array2<f64> = if let Some(bl) = baseline {
+    // The baseline is applied to each segment's own copy of its columns
+    // (see the segment loop), so no second full-size spectrogram is made.
+    if let Some(bl) = baseline {
         if bl.len() != f {
             return Err(format!(
                 "baseline length {} does not match n_freqs {}",
                 bl.len(), f
             ));
         }
-        let mut m = spect.to_owned();
-        for r in 0..f {
-            let denom = bl[r];
-            if !denom.is_finite() || denom == 0.0 {
-                continue;
-            }
-            for c in 0..t {
-                m[[r, c]] /= denom;
-            }
-        }
-        m
-    } else {
-        spect.to_owned()
-    };
+    }
 
     // MATLAB-compatible segmentation.
     let dt = stimes[1] - stimes[0];
@@ -971,10 +959,15 @@ pub fn extract_tfpeaks(
                     return Err("cancelled".to_string());
                 }
             }
-            // Make the segment spect contiguous. Trim / merge require it.
-            let sub_spect = spect_owned
+            // Copy the segment's columns, which also makes them contiguous
+            // (trim / merge require it), and divide each row of the copy by
+            // its baseline value.
+            let mut sub_spect = spect
                 .slice(ndarray::s![.., segment.start..segment.end])
                 .to_owned();
+            if let Some(bl) = baseline {
+                divide_rows_by_baseline(&mut sub_spect, bl);
+            }
             let sub_times = stimes
                 .slice(ndarray::s![segment.start..segment.end])
                 .to_owned();
@@ -1042,6 +1035,21 @@ pub fn extract_tfpeaks(
     );
 
     Ok((take_indices(&all_peaks, &keep), labels_full))
+}
+
+/// Divide every row of `spect` by that row's baseline value. A row whose
+/// baseline value is zero or not finite is left as it is.
+fn divide_rows_by_baseline(spect: &mut Array2<f64>, baseline: ArrayView1<f64>) {
+    let (n_rows, n_cols) = spect.dim();
+    for r in 0..n_rows {
+        let denom = baseline[r];
+        if !denom.is_finite() || denom == 0.0 {
+            continue;
+        }
+        for c in 0..n_cols {
+            spect[[r, c]] /= denom;
+        }
+    }
 }
 
 /// One segment: its 1-based number and its column range `[start, end)`.
@@ -1870,5 +1878,48 @@ mod tests {
         check_stitch_case(6, 20, &[(0, 12), (8, 20)], &[4, 4], 1, 12);
         // Out of order.
         check_stitch_case(6, 20, &[(10, 20), (0, 10)], &[4, 4], 2, 13);
+    }
+
+    // ---- divide_rows_by_baseline ----
+
+    #[test]
+    fn baseline_division_per_segment_matches_whole_spectrogram() {
+        // Dividing each segment's copy of its columns gives the same bits
+        // as dividing the whole spectrogram and then cutting segments. The
+        // baseline holds a zero, a NaN and an infinity, which leave their
+        // rows undivided.
+        let n_rows = 6;
+        let n_cols = 23;
+        let mut state: u64 = 99;
+        let mut spect = Array2::<f64>::zeros((n_rows, n_cols));
+        for v in spect.iter_mut() {
+            *v = (next_pseudo_random(&mut state) % 100_000) as f64 / 7.0;
+        }
+        let baseline = Array1::from(vec![3.0, 0.0, f64::NAN, 0.1, f64::INFINITY, 7.0e-9]);
+
+        let mut whole = spect.clone();
+        divide_rows_by_baseline(&mut whole, baseline.view());
+        // Rows with an unusable baseline value are unchanged.
+        for &r in &[1usize, 2, 4] {
+            for c in 0..n_cols {
+                assert_eq!(whole[[r, c]].to_bits(), spect[[r, c]].to_bits());
+            }
+        }
+
+        for &(start, end) in &[(0usize, 10usize), (10, 20), (20, 23), (5, 5)] {
+            let mut segment = spect.slice(ndarray::s![.., start..end]).to_owned();
+            divide_rows_by_baseline(&mut segment, baseline.view());
+            for r in 0..n_rows {
+                for c in 0..(end - start) {
+                    assert_eq!(
+                        segment[[r, c]].to_bits(),
+                        whole[[r, start + c]].to_bits(),
+                        "row {} column {}",
+                        r,
+                        start + c
+                    );
+                }
+            }
+        }
     }
 }
