@@ -108,6 +108,52 @@ pub(crate) struct SophBuildOutputs {
     pub splinefit_phase: Option<SplineFitResult>,
 }
 
+/// Window length of the summary spectrogram, in seconds.
+const SUMMARY_WINDOW_LEN_S: f64 = 30.0;
+/// Time-half-bandwidth product of the summary spectrogram's tapers.
+const SUMMARY_NW: f64 = 15.0;
+/// Number of tapers of the summary spectrogram.
+const SUMMARY_N_TAPERS: usize = 29;
+
+/// Window length of the summary spectrogram in samples at rate `fs`.
+fn summary_window_samples(fs: f64) -> usize {
+    (SUMMARY_WINDOW_LEN_S * fs).round() as usize
+}
+
+/// True when a signal of `n_samples` is long enough for a summary
+/// spectrogram at rate `fs`.
+fn summary_spectrogram_fits(n_samples: usize, fs: f64) -> bool {
+    n_samples >= summary_window_samples(fs) + 4
+}
+
+/// Start computing the summary spectrogram's tapers on a worker thread.
+///
+/// The tapers (N = 30 s of samples, K = 29) take about a second to solve
+/// for and are first needed near the end of a run, on the calling thread,
+/// while the worker threads have nothing to do. A run calls this at its
+/// start, so the solve overlaps with artifact detection, which leaves most
+/// threads idle. `dpss_tapers` keeps its results for the life of the
+/// process, so `compute_summary_spectrogram` later finds the tapers ready,
+/// or waits for this solve to finish. Either way it gets the same tapers
+/// as a solve on its own thread.
+///
+/// Nothing is started when the signal is too short for a summary
+/// spectrogram, or when the crate is built without threads.
+pub(crate) fn start_summary_tapers(n_samples: usize, fs: f64) {
+    if !summary_spectrogram_fits(n_samples, fs) {
+        return;
+    }
+    #[cfg(feature = "parallel")]
+    {
+        let window_samples = summary_window_samples(fs);
+        rayon::spawn(move || {
+            // An error here is not reported: compute_summary_spectrogram
+            // makes the same call and reports it.
+            let _ = multitaper_rs::dpss::dpss_tapers(window_samples, SUMMARY_NW, SUMMARY_N_TAPERS);
+        });
+    }
+}
+
 /// Summary-figure overview spectrogram (NW=15, K=29, 30 s window, 15 s step,
 /// linear detrend, 2–25 Hz). MATLAB `displaySummaryPlot.m:220`. Returned in
 /// absolute time (windows shifted by `t0`).
@@ -127,11 +173,11 @@ pub fn compute_summary_spectrogram(
         }
     };
     let summary_freq_range: (f64, f64) = (2.0, 25.0);
-    let summary_window_len: f64 = 30.0;
+    let summary_window_len: f64 = SUMMARY_WINDOW_LEN_S;
     let summary_window_step: f64 = 15.0;
-    let summary_nw: f64 = 15.0;
-    let summary_k: usize = 29;
-    let summary_win_samples = (summary_window_len * fs).round() as usize;
+    let summary_nw: f64 = SUMMARY_NW;
+    let summary_k: usize = SUMMARY_N_TAPERS;
+    let summary_win_samples = summary_window_samples(fs);
     // FFT length: the next power of two at or above the window length, and
     // at least 256.
     let summary_nfft = {
@@ -141,7 +187,7 @@ pub fn compute_summary_spectrogram(
         }
         n
     };
-    if data_arr.len() < summary_win_samples + 4 {
+    if !summary_spectrogram_fits(data_arr.len(), fs) {
         report("summary spect: skipped (data too short)", 0.96);
         return Ok((Array2::zeros((0, 0)), Vec::new(), Vec::new()));
     }
@@ -595,5 +641,69 @@ mod tests {
         assert_eq!(with_series.hist_freq_centers, empty.hist_freq_centers);
         assert_eq!(with_series.sopower_bin_centers, empty.sopower_bin_centers);
         assert_eq!(with_series.sophase_bin_centers, empty.sophase_bin_centers);
+    }
+
+    /// The summary spectrogram is the same whether or not its tapers were
+    /// started early on a worker thread, and it is the spectrogram of the
+    /// documented parameters computed directly.
+    #[test]
+    fn summary_spectrogram_with_tapers_started_early() {
+        // A low rate keeps the taper solve short: 30 s at 20 Hz is 600 samples.
+        let fs = 20.0;
+        let n_samples = 5000;
+        let mut data = Array1::<f64>::zeros(n_samples);
+        for (i, v) in data.iter_mut().enumerate() {
+            let t = i as f64 / fs;
+            *v = (2.0 * std::f64::consts::PI * 3.0 * t).sin() + 0.3 * (0.7 * t).cos();
+        }
+
+        assert!(summary_spectrogram_fits(n_samples, fs));
+        start_summary_tapers(n_samples, fs);
+        let (spect, sfreqs, stimes) =
+            compute_summary_spectrogram(data.view(), fs, 100.0, None).unwrap();
+
+        let window_samples = summary_window_samples(fs);
+        assert_eq!(window_samples, 600);
+        let tapers =
+            multitaper_rs::dpss::dpss_tapers(window_samples, SUMMARY_NW, SUMMARY_N_TAPERS).unwrap();
+        let direct = compute_spectrogram(
+            data.view(),
+            tapers.view(),
+            None,
+            &SpectrogramParams {
+                fs,
+                frequency_range: (2.0, 25.0),
+                window_params: (SUMMARY_WINDOW_LEN_S, 15.0),
+                nfft: 1024,
+                detrend: DetrendMode::Linear,
+                weighting: Weighting::Unity,
+            },
+        )
+        .unwrap();
+        assert_eq!(spect.dim(), direct.mt_spectrogram.dim());
+        for (a, b) in spect.iter().zip(direct.mt_spectrogram.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert_eq!(sfreqs, direct.sfreqs.to_vec());
+        assert_eq!(stimes.len(), direct.stimes.len());
+        for (absolute, relative) in stimes.iter().zip(direct.stimes.iter()) {
+            assert_eq!(absolute.to_bits(), (relative + 100.0).to_bits());
+        }
+    }
+
+    /// A signal shorter than one window plus four samples has no summary
+    /// spectrogram, and no tapers are started for it.
+    #[test]
+    fn short_signal_has_no_summary_spectrogram() {
+        let fs = 20.0;
+        let too_short = summary_window_samples(fs) + 3;
+        assert!(!summary_spectrogram_fits(too_short, fs));
+        assert!(summary_spectrogram_fits(too_short + 1, fs));
+        start_summary_tapers(too_short, fs);
+        let data = Array1::<f64>::zeros(too_short);
+        let (spect, sfreqs, stimes) = compute_summary_spectrogram(data.view(), fs, 0.0, None).unwrap();
+        assert_eq!(spect.dim(), (0, 0));
+        assert!(sfreqs.is_empty());
+        assert!(stimes.is_empty());
     }
 }

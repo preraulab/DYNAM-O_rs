@@ -11,6 +11,7 @@ use crate::artifacts::{detect_artifacts_with_slope_test, ArtifactOpts, ZScoreMet
 use crate::baseline::{build_baseline_exclude, compute_baseline};
 use crate::extract_pipeline::{extract_tfpeaks, ExtractParams, SegmentPeaks};
 use crate::mask::mask_spectrogram;
+use crate::parallel::*;
 use crate::refine::{hann_event_spectra, refine_from_spectra, DetrendOpt};
 
 // -------- Public types --------
@@ -436,31 +437,55 @@ fn to_vec(view: ArrayView1<f64>) -> Vec<f64> { view.iter().copied().collect() }
 /// every segment trims against the same baseline-reference floor — without
 /// this, per-segment-min trimming makes us drop peaks at segment edges and
 /// drift ~2% off MATLAB's count.
+///
+/// The minimum of each usable row is found on its own thread, and the row
+/// minima are then combined in row order with the same strict `<` test a
+/// single scan uses. A value replaces the running minimum only when it is
+/// strictly smaller, so the result is the first smallest value in row-major
+/// order, the same bits as one scan over the whole spectrogram (which
+/// matters only for telling 0.0 from -0.0).
 fn compute_global_trim_shift(spect: ArrayView2<f64>, baseline: Option<ArrayView1<f64>>) -> f64 {
     let (f, t) = spect.dim();
-    let mut min_val = f64::INFINITY;
-    #[allow(clippy::single_match)]
-    match baseline {
-        Some(bl) => {
-            let mut any_good = false;
-            for r in 0..f {
+    if let Some(bl) = baseline {
+        // Minimum of `row / baseline` for each row with a usable baseline
+        // value, `None` for the other rows.
+        let row_minima: Vec<Option<f64>> = (0..f)
+            .into_par_iter()
+            .map(|r| {
                 let bv = bl[r];
-                if bv > 0.0 && bv.is_finite() {
-                    any_good = true;
-                    for c in 0..t {
-                        let v = spect[[r, c]] / bv;
-                        if v < min_val { min_val = v; }
+                if !(bv > 0.0 && bv.is_finite()) {
+                    return None;
+                }
+                let mut row_min = f64::INFINITY;
+                for c in 0..t {
+                    let v = spect[[r, c]] / bv;
+                    if v < row_min {
+                        row_min = v;
                     }
                 }
-            }
-            if any_good {
-                return min_val;
+                Some(row_min)
+            })
+            .collect();
+
+        let mut min_val = f64::INFINITY;
+        let mut any_good = false;
+        for row_min in row_minima.into_iter().flatten() {
+            any_good = true;
+            if row_min < min_val {
+                min_val = row_min;
             }
         }
-        None => {}
+        if any_good {
+            return min_val;
+        }
     }
+    // No baseline, or no row with a usable baseline value: the minimum of
+    // the spectrogram itself.
+    let mut min_val = f64::INFINITY;
     for v in spect.iter() {
-        if *v < min_val { min_val = *v; }
+        if *v < min_val {
+            min_val = *v;
+        }
     }
     min_val
 }
@@ -1116,6 +1141,11 @@ fn run_dynamo_impl(
     }
     let t_trim_arr = Array1::from(t_trim);
 
+    // The summary spectrogram at the end of the run needs its own taper
+    // set. Solving for it starts now on a worker thread, beside artifact
+    // detection.
+    crate::run::soph_build::start_summary_tapers(data_trim.len(), fs);
+
     // 2. Artifact detection.
     report("detecting artifacts", 0.005);
     check_cancel()?;
@@ -1715,6 +1745,92 @@ pub fn detect_artifacts_default(data: &[f64], fs: f64) -> Result<Vec<bool>, Dyna
     let slope_crit = -0.5;
     detect_artifacts_with_slope_test(data, fs, &opts, slope_crit)
         .map_err(|e| DynamoError::stage("artifact_detection", e))
+}
+
+#[cfg(test)]
+mod trim_shift_tests {
+    use super::compute_global_trim_shift;
+    use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+
+    /// One scan over the whole spectrogram, row by row.
+    fn trim_shift_single_scan(spect: ArrayView2<f64>, baseline: Option<ArrayView1<f64>>) -> f64 {
+        let (f, t) = spect.dim();
+        let mut min_val = f64::INFINITY;
+        if let Some(bl) = baseline {
+            let mut any_good = false;
+            for r in 0..f {
+                let bv = bl[r];
+                if bv > 0.0 && bv.is_finite() {
+                    any_good = true;
+                    for c in 0..t {
+                        let v = spect[[r, c]] / bv;
+                        if v < min_val {
+                            min_val = v;
+                        }
+                    }
+                }
+            }
+            if any_good {
+                return min_val;
+            }
+        }
+        for v in spect.iter() {
+            if *v < min_val {
+                min_val = *v;
+            }
+        }
+        min_val
+    }
+
+    #[test]
+    fn global_trim_shift_matches_single_scan() {
+        let n_rows = 37;
+        let n_cols = 211;
+        let mut state: u64 = 12345;
+        let mut next = || -> f64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) % 100_000) as f64 / 9.0
+        };
+        let mut spect = Array2::<f64>::zeros((n_rows, n_cols));
+        for v in spect.iter_mut() {
+            *v = next();
+        }
+        // Zeros of both signs, NaNs and a masked (all zero) row.
+        spect[[3, 7]] = 0.0;
+        spect[[20, 100]] = -0.0;
+        spect[[21, 5]] = 0.0;
+        spect[[9, 9]] = f64::NAN;
+        for c in 0..n_cols {
+            spect[[30, c]] = 0.0;
+        }
+        let mut baseline_values: Vec<f64> = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
+            baseline_values.push(1.0 + r as f64 / 3.0);
+        }
+        baseline_values[0] = 0.0;
+        baseline_values[5] = f64::NAN;
+        baseline_values[6] = f64::INFINITY;
+        baseline_values[7] = -2.0;
+        let baseline = Array1::from(baseline_values);
+
+        let cases: Vec<(Array2<f64>, Option<Array1<f64>>)> = vec![
+            (spect.clone(), Some(baseline.clone())),
+            (spect.clone(), None),
+            // No usable baseline value at all.
+            (spect.clone(), Some(Array1::from(vec![0.0; n_rows]))),
+            // Strictly positive spectrogram.
+            (spect.mapv(|v| if v.is_nan() { 1.0 } else { v.abs() + 0.5 }), Some(baseline.clone())),
+            // One row, and no columns.
+            (spect.slice(ndarray::s![0..1, ..]).to_owned(), Some(Array1::from(vec![2.0]))),
+            (Array2::<f64>::zeros((n_rows, 0)), Some(baseline.clone())),
+        ];
+        for (case_index, (case_spect, case_baseline)) in cases.iter().enumerate() {
+            let baseline_view = case_baseline.as_ref().map(|b| b.view());
+            let expected = trim_shift_single_scan(case_spect.view(), baseline_view);
+            let found = compute_global_trim_shift(case_spect.view(), baseline_view);
+            assert_eq!(found.to_bits(), expected.to_bits(), "case {}: {} vs {}", case_index, found, expected);
+        }
+    }
 }
 
 #[cfg(test)]

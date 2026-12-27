@@ -899,28 +899,16 @@ pub fn extract_tfpeaks(
     if f == 0 || t == 0 || stimes.len() < 2 {
         return Ok((SegmentPeaks::default(), Array2::<i64>::zeros((f, t))));
     }
-    // Apply baseline once up front (broadcast divide along rows).
-    let spect_owned: Array2<f64> = if let Some(bl) = baseline {
+    // The baseline is applied to each segment's own copy of its columns
+    // (see the segment loop), so no second full-size spectrogram is made.
+    if let Some(bl) = baseline {
         if bl.len() != f {
             return Err(format!(
                 "baseline length {} does not match n_freqs {}",
                 bl.len(), f
             ));
         }
-        let mut m = spect.to_owned();
-        for r in 0..f {
-            let denom = bl[r];
-            if !denom.is_finite() || denom == 0.0 {
-                continue;
-            }
-            for c in 0..t {
-                m[[r, c]] /= denom;
-            }
-        }
-        m
-    } else {
-        spect.to_owned()
-    };
+    }
 
     // MATLAB-compatible segmentation.
     let dt = stimes[1] - stimes[0];
@@ -936,13 +924,6 @@ pub fn extract_tfpeaks(
     let n_segs = ((t as f64) / (max_dx as f64)).ceil() as usize;
     let new_dx = (((t as f64) / (n_segs as f64)).ceil() as usize).max(1);
 
-    /// One segment: its 1-based number and its column range `[start, end)`.
-    #[derive(Clone, Copy)]
-    struct SegmentBounds {
-        segment_num: usize,
-        start: usize,
-        end: usize,
-    }
     let mut seg_bounds: Vec<SegmentBounds> = Vec::with_capacity(n_segs);
     for ii in 0..n_segs {
         let start = ii * new_dx;
@@ -978,10 +959,15 @@ pub fn extract_tfpeaks(
                     return Err("cancelled".to_string());
                 }
             }
-            // Make the segment spect contiguous. Trim / merge require it.
-            let sub_spect = spect_owned
+            // Copy the segment's columns, which also makes them contiguous
+            // (trim / merge require it), and divide each row of the copy by
+            // its baseline value.
+            let mut sub_spect = spect
                 .slice(ndarray::s![.., segment.start..segment.end])
                 .to_owned();
+            if let Some(bl) = baseline {
+                divide_rows_by_baseline(&mut sub_spect, bl);
+            }
             let sub_times = stimes
                 .slice(ndarray::s![segment.start..segment.end])
                 .to_owned();
@@ -1011,58 +997,226 @@ pub fn extract_tfpeaks(
         );
     }
 
-    // Stitch per-segment labels into a full (F, T) image with running
-    // label offset so that peak row k in the concatenated SegmentPeaks
-    // maps to label k+1 in the global image.
+    // Concatenate the per-segment peak tables in segment order. Segment
+    // label j of a segment becomes global label `label_offset + j`, where
+    // the offset is the number of peaks in all earlier segments, so peak
+    // row k of the concatenated table carries global label k + 1.
     let mut all_peaks = SegmentPeaks::default();
-    let mut labels_full = Array2::<i64>::zeros((f, t));
-    let mut offset: i64 = 0;
-    for (segment_result, segment) in results.into_iter().zip(seg_bounds.iter()) {
-        match segment_result {
-            Ok((segment_peaks, segment_labels)) => {
-                let n_here = segment_peaks.len() as i64;
-                // Write with offset into the global image.
-                let (n_rows, n_cols) = segment_labels.dim();
-                debug_assert_eq!(n_rows, f);
-                debug_assert_eq!(n_cols, segment.end - segment.start);
-                for r in 0..n_rows {
-                    for c in 0..n_cols {
-                        let v = segment_labels[[r, c]];
-                        if v > 0 {
-                            labels_full[[r, segment.start + c]] = v + offset;
-                        }
-                    }
-                }
-                all_peaks.extend(segment_peaks);
-                offset += n_here;
-            }
-            Err(e) => return Err(e),
-        }
+    let mut segment_label_images: Vec<Array2<i64>> = Vec::with_capacity(results.len());
+    let mut label_offsets: Vec<i64> = Vec::with_capacity(results.len());
+    let mut label_offset: i64 = 0;
+    for segment_result in results {
+        let (segment_peaks, segment_labels) = segment_result?;
+        label_offsets.push(label_offset);
+        label_offset += segment_peaks.len() as i64;
+        all_peaks.extend(segment_peaks);
+        segment_label_images.push(segment_labels);
     }
 
     // filterStatsTable: Duration ∈ (dur_min, dur_max), Bandwidth ∈ (bw_min, bw_max),
     // PeakFrequency ∈ (freq_min, freq_max), pow2db(Height) > ht_db_min.
     let keep = filter_indices(&all_peaks, params);
 
-    // Build a remap from old global label id -> new label id (1..n_kept).
-    // Peaks not in `keep` -> 0. Indexed by the old id (1-based).
-    let mut remap_filter: Vec<i64> = vec![0; all_peaks.len() + 1];
+    // Table from global label id (1-based index) to final label id
+    // (1..n_kept). A peak that is not kept maps to 0.
+    let mut final_label_of_global: Vec<i64> = vec![0; all_peaks.len() + 1];
     for (new_idx, &old_idx) in keep.iter().enumerate() {
-        // old label id = old_idx + 1 (1-based global id)
-        remap_filter[old_idx + 1] = (new_idx as i64) + 1;
+        final_label_of_global[old_idx + 1] = (new_idx as i64) + 1;
     }
-    for v in labels_full.iter_mut() {
-        if *v > 0 {
-            let old = *v as usize;
-            if old < remap_filter.len() {
-                *v = remap_filter[old];
-            } else {
-                *v = 0;
+
+    // Write every segment's final labels into the full (F, T) image.
+    let labels_full = stitch_segment_labels(
+        f,
+        t,
+        &seg_bounds,
+        segment_label_images,
+        &label_offsets,
+        &final_label_of_global,
+    );
+
+    Ok((take_indices(&all_peaks, &keep), labels_full))
+}
+
+/// Divide every row of `spect` by that row's baseline value. A row whose
+/// baseline value is zero or not finite is left as it is.
+fn divide_rows_by_baseline(spect: &mut Array2<f64>, baseline: ArrayView1<f64>) {
+    let (n_rows, n_cols) = spect.dim();
+    for r in 0..n_rows {
+        let denom = baseline[r];
+        if !denom.is_finite() || denom == 0.0 {
+            continue;
+        }
+        for c in 0..n_cols {
+            spect[[r, c]] /= denom;
+        }
+    }
+}
+
+/// One segment: its 1-based number and its column range `[start, end)`.
+#[derive(Clone, Copy)]
+struct SegmentBounds {
+    segment_num: usize,
+    start: usize,
+    end: usize,
+}
+
+/// Final label of one pixel, given its label inside its segment.
+///
+/// A pixel outside every region (label 0 or less) stays 0. Otherwise the
+/// segment label plus the segment's offset is the global label, and the
+/// table gives the final label for it. A global label past the end of the
+/// table belongs to no peak and becomes 0.
+#[inline]
+fn final_label_for_pixel(
+    segment_label: i64,
+    label_offset: i64,
+    final_label_of_global: &[i64],
+) -> i64 {
+    if segment_label <= 0 {
+        return 0;
+    }
+    let global_label = (segment_label + label_offset) as usize;
+    if global_label < final_label_of_global.len() {
+        final_label_of_global[global_label]
+    } else {
+        0
+    }
+}
+
+/// True when every segment can be written by its own thread: the column
+/// ranges are in increasing order, do not overlap, lie inside the image,
+/// and each label image has exactly the shape of its column range.
+fn segments_tile_disjoint_columns(
+    n_rows: usize,
+    n_cols: usize,
+    segments: &[SegmentBounds],
+    segment_label_images: &[Array2<i64>],
+) -> bool {
+    if segments.len() != segment_label_images.len() {
+        return false;
+    }
+    let mut previous_end: usize = 0;
+    for (segment, segment_labels) in segments.iter().zip(segment_label_images.iter()) {
+        if segment.start < previous_end || segment.end < segment.start || segment.end > n_cols {
+            return false;
+        }
+        if segment_labels.dim() != (n_rows, segment.end - segment.start) {
+            return false;
+        }
+        previous_end = segment.end;
+    }
+    true
+}
+
+/// Build the full (n_rows, n_cols) label image from the per-segment label
+/// images, with every label already mapped to its final value.
+///
+/// `label_offsets[i]` is added to the positive labels of segment i to get
+/// global labels, and `final_label_of_global` maps a global label to the
+/// final one (see `final_label_for_pixel`). Columns that no segment covers
+/// stay 0.
+///
+/// The segments of `extract_tfpeaks` cover disjoint column ranges, so each
+/// one is written into its own column block on its own thread. Input that
+/// does not have that shape takes `stitch_segment_labels_serial`.
+///
+/// The segment label images are taken by value and each one is freed as
+/// soon as it has been written, so the full image and the segment images
+/// are never all in memory together.
+fn stitch_segment_labels(
+    n_rows: usize,
+    n_cols: usize,
+    segments: &[SegmentBounds],
+    segment_label_images: Vec<Array2<i64>>,
+    label_offsets: &[i64],
+    final_label_of_global: &[i64],
+) -> Array2<i64> {
+    if !segments_tile_disjoint_columns(n_rows, n_cols, segments, &segment_label_images) {
+        return stitch_segment_labels_serial(
+            n_rows,
+            n_cols,
+            segments,
+            segment_label_images,
+            label_offsets,
+            final_label_of_global,
+        );
+    }
+
+    let mut labels_full = Array2::<i64>::zeros((n_rows, n_cols));
+
+    // Cut the image into one mutable column block per segment. The blocks
+    // do not overlap, so each can be handed to a different thread.
+    struct SegmentBlock<'a> {
+        destination: ndarray::ArrayViewMut2<'a, i64>,
+        segment_labels: Array2<i64>,
+        label_offset: i64,
+    }
+    let mut blocks: Vec<SegmentBlock> = Vec::with_capacity(segments.len());
+    let mut remaining = labels_full.view_mut();
+    let mut remaining_start: usize = 0;
+    for (i, segment_labels) in segment_label_images.into_iter().enumerate() {
+        let segment = &segments[i];
+        // Drop the uncovered columns before this segment, then take its block.
+        let (_gap, from_segment_start) =
+            remaining.split_at(ndarray::Axis(1), segment.start - remaining_start);
+        let (destination, after_segment) =
+            from_segment_start.split_at(ndarray::Axis(1), segment.end - segment.start);
+        blocks.push(SegmentBlock {
+            destination,
+            segment_labels,
+            label_offset: label_offsets[i],
+        });
+        remaining = after_segment;
+        remaining_start = segment.end;
+    }
+
+    blocks.into_par_iter().for_each(|mut block| {
+        // Row by row: a row of a column block is contiguous in memory in
+        // both the full image and the segment image.
+        for r in 0..n_rows {
+            let source_row = block.segment_labels.row(r);
+            let mut destination_row = block.destination.row_mut(r);
+            for (destination, &segment_label) in destination_row.iter_mut().zip(source_row.iter()) {
+                *destination =
+                    final_label_for_pixel(segment_label, block.label_offset, final_label_of_global);
+            }
+        }
+        // `block` goes out of scope here, which frees its segment image.
+    });
+
+    labels_full
+}
+
+/// Single-thread form of `stitch_segment_labels` that makes no assumption
+/// about the segments. Segments are written in order and only their region
+/// pixels (label above 0) are written, so where two segments overlap the
+/// later segment's regions lie on top of the earlier one's.
+fn stitch_segment_labels_serial(
+    n_rows: usize,
+    n_cols: usize,
+    segments: &[SegmentBounds],
+    segment_label_images: Vec<Array2<i64>>,
+    label_offsets: &[i64],
+    final_label_of_global: &[i64],
+) -> Array2<i64> {
+    let mut labels_full = Array2::<i64>::zeros((n_rows, n_cols));
+    for (i, segment_labels) in segment_label_images.into_iter().enumerate() {
+        let segment = &segments[i];
+        let (segment_rows, segment_cols) = segment_labels.dim();
+        for r in 0..segment_rows {
+            for c in 0..segment_cols {
+                let segment_label = segment_labels[[r, c]];
+                if segment_label > 0 {
+                    labels_full[[r, segment.start + c]] = final_label_for_pixel(
+                        segment_label,
+                        label_offsets[i],
+                        final_label_of_global,
+                    );
+                }
             }
         }
     }
-
-    Ok((take_indices(&all_peaks, &keep), labels_full))
+    labels_full
 }
 
 /// Row indices of the peaks that pass MATLAB `filterStatsTable`: Duration,
@@ -1566,5 +1720,206 @@ mod tests {
             None, Some(always_cancel),
         );
         assert!(r.is_err(), "a canceled extract_tfpeaks must return Err");
+    }
+
+    // ---- stitch_segment_labels ----
+
+    /// The plain two-pass form: write every region pixel with its global
+    /// label, then map every global label to its final one.
+    fn stitch_two_pass_reference(
+        n_rows: usize,
+        n_cols: usize,
+        segments: &[SegmentBounds],
+        segment_label_images: &[Array2<i64>],
+        label_offsets: &[i64],
+        final_label_of_global: &[i64],
+    ) -> Array2<i64> {
+        let mut labels_full = Array2::<i64>::zeros((n_rows, n_cols));
+        for (i, segment) in segments.iter().enumerate() {
+            let segment_labels = &segment_label_images[i];
+            for r in 0..segment_labels.nrows() {
+                for c in 0..segment_labels.ncols() {
+                    let v = segment_labels[[r, c]];
+                    if v > 0 {
+                        labels_full[[r, segment.start + c]] = v + label_offsets[i];
+                    }
+                }
+            }
+        }
+        for v in labels_full.iter_mut() {
+            if *v > 0 {
+                let old = *v as usize;
+                if old < final_label_of_global.len() {
+                    *v = final_label_of_global[old];
+                } else {
+                    *v = 0;
+                }
+            }
+        }
+        labels_full
+    }
+
+    /// Small deterministic generator, so the cases need no extra crate.
+    fn next_pseudo_random(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+
+    /// One stitching case: segments given as column ranges and the number
+    /// of labels each segment uses. `keep_every` selects which global
+    /// labels are kept (0 keeps none).
+    fn check_stitch_case(
+        n_rows: usize,
+        n_cols: usize,
+        column_ranges: &[(usize, usize)],
+        labels_per_segment: &[i64],
+        keep_every: usize,
+        seed: u64,
+    ) {
+        let mut state = seed;
+        let mut segments: Vec<SegmentBounds> = Vec::new();
+        let mut images: Vec<Array2<i64>> = Vec::new();
+        let mut offsets: Vec<i64> = Vec::new();
+        let mut offset: i64 = 0;
+        for (i, &(start, end)) in column_ranges.iter().enumerate() {
+            segments.push(SegmentBounds { segment_num: i + 1, start, end });
+            let n_labels = labels_per_segment[i];
+            let mut image = Array2::<i64>::zeros((n_rows, end - start));
+            for v in image.iter_mut() {
+                // Values run from -1 to n_labels + 1: background, a
+                // negative value, every label, and one label past the
+                // segment's own count.
+                let span = (n_labels + 3) as u64;
+                *v = (next_pseudo_random(&mut state) % span) as i64 - 1;
+            }
+            images.push(image);
+            offsets.push(offset);
+            offset += n_labels;
+        }
+        let n_global = offset as usize;
+        let mut final_label_of_global: Vec<i64> = vec![0; n_global + 1];
+        let mut next_final: i64 = 1;
+        for global in 1..=n_global {
+            if keep_every > 0 && global % keep_every == 0 {
+                final_label_of_global[global] = next_final;
+                next_final += 1;
+            }
+        }
+
+        let expected = stitch_two_pass_reference(
+            n_rows, n_cols, &segments, &images, &offsets, &final_label_of_global,
+        );
+        let serial = stitch_segment_labels_serial(
+            n_rows, n_cols, &segments, images.clone(), &offsets, &final_label_of_global,
+        );
+        let stitched = stitch_segment_labels(
+            n_rows, n_cols, &segments, images.clone(), &offsets, &final_label_of_global,
+        );
+        assert_eq!(serial, expected, "serial stitch differs from the two-pass reference");
+        assert_eq!(stitched, expected, "stitch differs from the two-pass reference");
+    }
+
+    #[test]
+    fn stitch_one_segment() {
+        check_stitch_case(7, 12, &[(0, 12)], &[5], 1, 1);
+        check_stitch_case(7, 12, &[(0, 12)], &[5], 2, 2);
+    }
+
+    #[test]
+    fn stitch_last_segment_narrower() {
+        check_stitch_case(9, 23, &[(0, 10), (10, 20), (20, 23)], &[4, 6, 2], 1, 3);
+        check_stitch_case(9, 23, &[(0, 10), (10, 20), (20, 23)], &[4, 6, 2], 3, 4);
+    }
+
+    #[test]
+    fn stitch_segments_without_peaks_or_columns() {
+        // The middle segment has no labels at all, and one segment has no
+        // columns.
+        check_stitch_case(5, 30, &[(0, 10), (10, 20), (20, 20), (20, 30)], &[3, 0, 0, 4], 1, 5);
+        // No segments, and an image with no rows.
+        check_stitch_case(5, 30, &[], &[], 1, 6);
+        check_stitch_case(0, 30, &[(0, 15), (15, 30)], &[2, 2], 1, 7);
+    }
+
+    #[test]
+    fn stitch_no_peaks_kept() {
+        check_stitch_case(6, 40, &[(0, 20), (20, 40)], &[7, 9], 0, 8);
+    }
+
+    #[test]
+    fn stitch_uncovered_columns_stay_zero() {
+        // A skipped last segment leaves columns that no segment covers, and
+        // so does a gap between two segments.
+        check_stitch_case(4, 21, &[(0, 10), (10, 20)], &[3, 3], 1, 9);
+        check_stitch_case(4, 30, &[(2, 9), (14, 25)], &[3, 3], 2, 10);
+    }
+
+    #[test]
+    fn stitch_many_segments_large_image() {
+        let n_cols = 4000;
+        let width = 37;
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut labels: Vec<i64> = Vec::new();
+        let mut start = 0;
+        while start < n_cols {
+            let end = (start + width).min(n_cols);
+            ranges.push((start, end));
+            labels.push(((start / width) % 11) as i64);
+            start = end;
+        }
+        check_stitch_case(65, n_cols, &ranges, &labels, 3, 11);
+    }
+
+    #[test]
+    fn stitch_overlapping_or_unsorted_segments_take_the_serial_path() {
+        // Overlap: the later segment's regions lie on top.
+        check_stitch_case(6, 20, &[(0, 12), (8, 20)], &[4, 4], 1, 12);
+        // Out of order.
+        check_stitch_case(6, 20, &[(10, 20), (0, 10)], &[4, 4], 2, 13);
+    }
+
+    // ---- divide_rows_by_baseline ----
+
+    #[test]
+    fn baseline_division_per_segment_matches_whole_spectrogram() {
+        // Dividing each segment's copy of its columns gives the same bits
+        // as dividing the whole spectrogram and then cutting segments. The
+        // baseline holds a zero, a NaN and an infinity, which leave their
+        // rows undivided.
+        let n_rows = 6;
+        let n_cols = 23;
+        let mut state: u64 = 99;
+        let mut spect = Array2::<f64>::zeros((n_rows, n_cols));
+        for v in spect.iter_mut() {
+            *v = (next_pseudo_random(&mut state) % 100_000) as f64 / 7.0;
+        }
+        let baseline = Array1::from(vec![3.0, 0.0, f64::NAN, 0.1, f64::INFINITY, 7.0e-9]);
+
+        let mut whole = spect.clone();
+        divide_rows_by_baseline(&mut whole, baseline.view());
+        // Rows with an unusable baseline value are unchanged.
+        for &r in &[1usize, 2, 4] {
+            for c in 0..n_cols {
+                assert_eq!(whole[[r, c]].to_bits(), spect[[r, c]].to_bits());
+            }
+        }
+
+        for &(start, end) in &[(0usize, 10usize), (10, 20), (20, 23), (5, 5)] {
+            let mut segment = spect.slice(ndarray::s![.., start..end]).to_owned();
+            divide_rows_by_baseline(&mut segment, baseline.view());
+            for r in 0..n_rows {
+                for c in 0..(end - start) {
+                    assert_eq!(
+                        segment[[r, c]].to_bits(),
+                        whole[[r, start + c]].to_bits(),
+                        "row {} column {}",
+                        r,
+                        start + c
+                    );
+                }
+            }
+        }
     }
 }
